@@ -1,0 +1,104 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: workflows
+    // Document ID: auto-generated
+    // Fields:
+    //   - name: string (required)
+    //   - description: string
+    //   - userId: string (required, owner)
+    //   - status: string (idle/running/completed/failed)
+    //   - lastRun: string (ISO date)
+    //   - createdAt: string (ISO date)
+    //   - steps: list (objects)
+    //
+    // Collection: logs
+    // Document ID: auto-generated
+    // Fields:
+    //   - workflowId: string (required)
+    //   - userId: string (required, owner)
+    //   - timestamp: string (required, ISO date)
+    //   - action: string (required)
+    //   - result: string
+    //   - status: string (success/error)
+    //
+    // Collection: users
+    // Document ID: userId (required)
+    // Fields:
+    //   - uid: string (required)
+    //   - email: string
+    //   - displayName: string
+    //   - preferences: map
+    //
+    // ===============================================================
+
+    // Helper Functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.userId;
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string && dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$");
+    }
+
+    // Domain Validators
+    function isValidWorkflow(data) {
+      return data.keys().hasAll(['name', 'userId', 'status', 'createdAt']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() < 100 &&
+             data.userId == request.auth.uid &&
+             data.status in ['idle', 'running', 'completed', 'failed'] &&
+             isValidDateString(data.createdAt);
+    }
+
+    function isValidLog(data) {
+      return data.keys().hasAll(['workflowId', 'userId', 'timestamp', 'action', 'status']) &&
+             data.workflowId is string &&
+             data.userId == request.auth.uid &&
+             isValidDateString(data.timestamp) &&
+             data.action is string && data.action.size() < 500 &&
+             data.status in ['success', 'error'];
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid']) &&
+             data.uid == request.auth.uid &&
+             (!('email' in data) || isValidEmail(data.email));
+    }
+
+    // Matches
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidUser(request.resource.data);
+    }
+
+    match /workflows/{workflowId} {
+      allow read: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidWorkflow(request.resource.data);
+      allow update: if isDocOwner() && isValidWorkflow(request.resource.data);
+      allow delete: if isDocOwner();
+    }
+
+    match /logs/{logId} {
+      allow read: if isAuthenticated() && (resource == null || resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidLog(request.resource.data);
+      allow delete: if isDocOwner();
+    }
+  }
+}

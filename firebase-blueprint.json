@@ -1,0 +1,70 @@
+{
+  "entities": {
+    "Workflow": {
+      "title": "Workflow",
+      "description": "An automation workflow consisting of multiple steps.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "userId": { "type": "string" },
+        "status": { "type": "string", "enum": ["idle", "running", "completed", "failed"] },
+        "lastRun": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "steps": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      },
+      "required": ["name", "userId", "status", "createdAt"]
+    },
+    "TaskLog": {
+      "title": "TaskLog",
+      "description": "Log of a task execution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "workflowId": { "type": "string" },
+        "userId": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "action": { "type": "string" },
+        "result": { "type": "string" },
+        "status": { "type": "string", "enum": ["success", "error"] }
+      },
+      "required": ["workflowId", "userId", "timestamp", "action", "status"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User preferences and profile information.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "preferences": {
+          "type": "object",
+          "properties": {
+            "theme": { "type": "string", "enum": ["light", "dark"] },
+            "automationLevel": { "type": "string", "enum": ["manual", "assisted", "autonomous"] }
+          }
+        }
+      },
+      "required": ["uid"]
+    }
+  },
+  "firestore": {
+    "/workflows/{workflowId}": {
+      "schema": "Workflow",
+      "description": "Collection of workflows."
+    },
+    "/logs/{logId}": {
+      "schema": "TaskLog",
+      "description": "Collection of activity logs."
+    },
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User profiles."
+    }
+  }
+}
