@@ -3,14 +3,13 @@ import { User as FirebaseUser } from 'firebase/auth';
 import { 
   LayoutDashboard, 
   Settings, 
-  Calendar as CalendarIcon, 
   Zap, 
   BarChart3, 
-  History,
+  Radio,
+  ShieldCheck,
   User,
   LogOut,
-  LogIn,
-  ChevronRight
+  LogIn
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { motion } from 'motion/react';
@@ -25,11 +24,11 @@ interface SidebarProps {
 
 const navItems = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'workflows', label: 'Workflows', icon: Zap },
-  { id: 'calendar', label: 'Scheduling', icon: CalendarIcon },
+  { id: 'workflows', label: 'Workflow Studio', icon: Zap },
+  { id: 'stream', label: 'Live Telemetry', icon: Radio },
+  { id: 'audit', label: 'Security Audit', icon: ShieldCheck },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
-  { id: 'history', label: 'Activity Hub', icon: History },
-  { id: 'settings', label: 'Settings', icon: Settings },
+  { id: 'settings', label: 'Privacy & Guardrails', icon: Settings },
 ];
 
 export function Sidebar({ activeTab, setActiveTab, user, onLogout, onLogin }: SidebarProps) {
