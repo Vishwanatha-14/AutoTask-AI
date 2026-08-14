@@ -253,7 +253,7 @@ class ActionRegistry:
     def check_security(self, action_name: str, target_element: Optional[str], parameters: Dict[str, Any]) -> None:
         """
         Enforces strict safety boundaries.
-        Rejects shell execution, arbitrary python execution, code injection attempts.
+        Rejects shell execution, arbitrary python execution, code injection attempts recursively.
         """
         # 1. Action name check
         if not isinstance(action_name, str):
@@ -269,13 +269,25 @@ class ActionRegistry:
                 if pat.search(target_element):
                     raise SecurityViolationError(f"Security violation in target_element '{target_element}': Code/shell injection prohibited.")
 
-        # 3. Parameters check
-        if parameters and isinstance(parameters, dict):
-            for k, v in parameters.items():
-                if isinstance(v, str):
-                    for pat in DANGEROUS_PATTERNS:
-                        if pat.search(v):
-                            raise SecurityViolationError(f"Security violation in parameter '{k}': Code/shell execution prohibited.")
+        # 3. Recursive parameters check
+        def _inspect_recursively(obj: Any, path: str = "parameters") -> None:
+            if isinstance(obj, str):
+                for pat in DANGEROUS_PATTERNS:
+                    if pat.search(obj):
+                        raise SecurityViolationError(f"Security violation in {path}: Code/shell execution prohibited.")
+            elif isinstance(obj, dict):
+                for k, v in obj.items():
+                    if isinstance(k, str):
+                        for pat in DANGEROUS_PATTERNS:
+                            if pat.search(k):
+                                raise SecurityViolationError(f"Security violation in parameter key '{k}' at {path}: Code/shell execution prohibited.")
+                    _inspect_recursively(v, f"{path}.{k}")
+            elif isinstance(obj, (list, tuple, set)):
+                for idx, item in enumerate(obj):
+                    _inspect_recursively(item, f"{path}[{idx}]")
+
+        if parameters is not None:
+            _inspect_recursively(parameters, "parameters")
 
     def validate_action(
         self,

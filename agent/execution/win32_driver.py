@@ -1,6 +1,6 @@
 """
 Native Win32 desktop automation driver for Phase 6 Execution Engine.
-Implements SendInput keyboard/mouse automation, window targeting, child control UIA/Win32 locator,
+Implements SendInput keyboard/mouse automation, Win32 window and child control enumeration,
 clipboard integration, and GDI desktop screenshot capture using pure ctypes standard library.
 """
 import sys
@@ -9,7 +9,6 @@ import os
 import struct
 import logging
 from typing import Dict, List, Tuple, Optional, Any
-from dataclasses import dataclass
 
 logger = logging.getLogger("agent.execution.win32_driver")
 
@@ -82,6 +81,21 @@ if IS_WINDOWS:
             ("y", wintypes.LONG),
         ]
 
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wintypes.DWORD),
+            ("biWidth", wintypes.LONG),
+            ("biHeight", wintypes.LONG),
+            ("biPlanes", wintypes.WORD),
+            ("biBitCount", wintypes.WORD),
+            ("biCompression", wintypes.DWORD),
+            ("biSizeImage", wintypes.DWORD),
+            ("biXPelsPerMeter", wintypes.LONG),
+            ("biYPelsPerMeter", wintypes.LONG),
+            ("biClrUsed", wintypes.DWORD),
+            ("biClrImportant", wintypes.DWORD),
+        ]
+
     # Input Constants
     INPUT_MOUSE = 0
     INPUT_KEYBOARD = 1
@@ -112,6 +126,163 @@ if IS_WINDOWS:
     BM_CLICK = 0x00F5
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    # -------------------------------------------------------------
+    # Explicit 64-bit / ARM64 Compatible ctypes API Signatures
+    # -------------------------------------------------------------
+    def _setup_win32_signatures():
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        gdi32 = ctypes.windll.gdi32
+
+        # User32 Window & Control APIs
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+
+        user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumChildWindows.restype = wintypes.BOOL
+
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+
+        # User32 Input APIs
+        user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+        user32.SetCursorPos.restype = wintypes.BOOL
+
+        user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+        user32.SendInput.restype = wintypes.UINT
+
+        # User32 Clipboard APIs
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        user32.GetClipboardData.restype = wintypes.HANDLE
+
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+
+        # User32 GDI Display APIs
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+
+        # Kernel32 Process & Memory APIs
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        if hasattr(kernel32, "QueryFullProcessImageNameW"):
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPWSTR,
+                ctypes.POINTER(wintypes.DWORD)
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = wintypes.LPVOID
+
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+        # GDI32 APIs
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+
+        gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+
+        gdi32.BitBlt.argtypes = [
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.DWORD
+        ]
+        gdi32.BitBlt.restype = wintypes.BOOL
+
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.LPVOID,
+            ctypes.POINTER(BITMAPINFOHEADER),
+            wintypes.UINT
+        ]
+        gdi32.GetDIBits.restype = ctypes.c_int
+
+    try:
+        _setup_win32_signatures()
+    except Exception as e:
+        logger.warning("Error initializing Win32 ctypes signatures: %s", e)
 
 
 # -------------------------------------------------------------
@@ -200,7 +371,7 @@ class Win32Driver:
         return IS_WINDOWS and ctypes is not None
 
     # -------------------------------------------------------------
-    # Window Targeting Primitives
+    # Window Targeting Primitives (Win32 Window Enumeration)
     # -------------------------------------------------------------
 
     @classmethod
@@ -218,13 +389,13 @@ class Win32Driver:
 
         # 1. Try exact match first
         hwnd_exact = user32.FindWindowW(None, str(query))
-        if hwnd_exact != 0:
-            return hwnd_exact
+        if hwnd_exact:
+            return int(hwnd_exact)
 
         matched_hwnd = None
 
         # 2. Enumerate all top-level windows for partial / substring / process match
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        WNDENUMPROC_TYPE = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def enum_callback(hwnd, lparam):
             nonlocal matched_hwnd
@@ -239,7 +410,7 @@ class Win32Driver:
                 title_lower = title.lower()
 
                 if query_clean in title_lower:
-                    matched_hwnd = hwnd
+                    matched_hwnd = int(hwnd)
                     return False  # Stop enumeration
 
             # Also check process name if query looks like an executable (e.g. notepad.exe)
@@ -247,7 +418,7 @@ class Win32Driver:
                 pid = wintypes.DWORD()
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 if pid.value:
-                    hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+                    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
                     if hproc:
                         exe_buff = ctypes.create_unicode_buffer(512)
                         size = wintypes.DWORD(512)
@@ -255,44 +426,44 @@ class Win32Driver:
                             if kernel32.QueryFullProcessImageNameW(hproc, 0, exe_buff, ctypes.byref(size)):
                                 exe_name = os.path.basename(exe_buff.value).lower()
                                 if exe_name == query_clean:
-                                    matched_hwnd = hwnd
+                                    matched_hwnd = int(hwnd)
                                     kernel32.CloseHandle(hproc)
                                     return False
                         kernel32.CloseHandle(hproc)
 
             return True
 
-        cb = WNDENUMPROC(enum_callback)
+        cb = WNDENUMPROC_TYPE(enum_callback)
         user32.EnumWindows(cb, 0)
         return matched_hwnd
 
     @classmethod
     def activate_window(cls, hwnd: int) -> bool:
-        """Brings the given window handle to the foreground."""
+        """Brings the given window handle to the foreground and verifies result."""
         if not cls.is_available() or not hwnd:
             return False
         user32 = ctypes.windll.user32
         user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetForegroundWindow(hwnd)
+        ret = bool(user32.SetForegroundWindow(hwnd))
         time.sleep(0.05)
-        return True
+        return ret
 
     @classmethod
     def close_window(cls, hwnd: int) -> bool:
         """Closes the given window handle gracefully via WM_CLOSE."""
         if not cls.is_available() or not hwnd:
             return False
-        ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-        return True
+        ret = bool(ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+        return ret
 
     # -------------------------------------------------------------
-    # Child UI Element Targeting (UIA / Win32 Control Tree)
+    # Child UI Element Targeting (Win32 Child Control Enumeration)
     # -------------------------------------------------------------
 
     @classmethod
     def find_child_element(cls, parent_hwnd: Optional[int], target_name: str) -> Optional[Tuple[int, int]]:
         """
-        Enumerates child controls within a parent window to find a target element by text/class/ID.
+        Enumerates child controls within a parent window to find a target element by text/class.
         Returns the screen center coordinates (x, y) of the matched control, or None.
         """
         if not cls.is_available() or not target_name:
@@ -307,7 +478,7 @@ class Win32Driver:
         target_clean = str(target_name).strip().lower()
         matched_coords = None
 
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        WNDENUMPROC_TYPE = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def enum_child_callback(hwnd, lparam):
             nonlocal matched_coords
@@ -341,44 +512,68 @@ class Win32Driver:
 
             return True
 
-        cb = WNDENUMPROC(enum_child_callback)
+        cb = WNDENUMPROC_TYPE(enum_child_callback)
         user32.EnumChildWindows(parent_hwnd, cb, 0)
         return matched_coords
 
     # -------------------------------------------------------------
-    # Keyboard Automation (SendInput)
+    # Keyboard Automation (SendInput with UTF-16 surrogate support)
     # -------------------------------------------------------------
 
     @classmethod
-    def send_unicode_char(cls, char: str) -> None:
-        """Sends a single Unicode character directly via SendInput."""
-        if not cls.is_available():
-            return
+    def send_unicode_char(cls, char: str) -> bool:
+        """
+        Sends Unicode character(s) directly via SendInput.
+        Correctly handles BMP characters and UTF-16 surrogate pairs for astral planes.
+        Returns True if and only if all SendInput events succeeded.
+        """
+        if not cls.is_available() or not char:
+            return False
         user32 = ctypes.windll.user32
-        code = ord(char)
 
-        inp_down = INPUT(type=INPUT_KEYBOARD)
-        inp_down.union.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
+        # Convert character into 16-bit UTF-16 code units
+        utf16_bytes = str(char).encode("utf-16le")
+        num_units = len(utf16_bytes) // 2
+        if num_units == 0:
+            return True
 
-        inp_up = INPUT(type=INPUT_KEYBOARD)
-        inp_up.union.ki = KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        code_units = struct.unpack(f"<{num_units}H", utf16_bytes)
+        for unit in code_units:
+            inp_down = INPUT(type=INPUT_KEYBOARD)
+            inp_down.union.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)
 
-        inputs = (INPUT * 2)(inp_down, inp_up)
-        user32.SendInput(2, inputs, ctypes.sizeof(INPUT))
+            inp_up = INPUT(type=INPUT_KEYBOARD)
+            inp_up.union.ki = KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+
+            inputs = (INPUT * 2)(inp_down, inp_up)
+            ret = user32.SendInput(2, inputs, ctypes.sizeof(INPUT))
+            if ret != 2:
+                logger.warning("SendInput failed for unicode unit 0x%04X (ret: %d != 2)", unit, ret)
+                return False
+
+        return True
 
     @classmethod
     def type_text(cls, text: str) -> bool:
-        """Types a string of text into the foreground window."""
+        """
+        Types a string of text into the foreground window using SendInput.
+        Handles full Unicode including UTF-16 surrogate pairs.
+        Returns False if any character insertion fails.
+        """
         if not cls.is_available() or text is None:
             return False
         for ch in str(text):
-            cls.send_unicode_char(ch)
-            time.sleep(0.01)
+            if not cls.send_unicode_char(ch):
+                return False
+            time.sleep(0.005)
         return True
 
     @classmethod
     def press_key(cls, key_name: str) -> bool:
-        """Presses and releases a single virtual key."""
+        """
+        Presses and releases a single virtual key.
+        Inspects SendInput return value to guarantee OS event insertion.
+        """
         if not cls.is_available() or not key_name:
             return False
 
@@ -399,14 +594,17 @@ class Win32Driver:
         inp_up.union.ki = KEYBDINPUT(wVk=vk_code, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
 
         inputs = (INPUT * 2)(inp_down, inp_up)
-        user32.SendInput(2, inputs, ctypes.sizeof(INPUT))
+        ret = user32.SendInput(2, inputs, ctypes.sizeof(INPUT))
+        if ret != 2:
+            logger.warning("SendInput failed for key '%s' (ret: %d != 2)", key_name, ret)
+            return False
         return True
 
     @classmethod
     def hotkey(cls, combo: str) -> bool:
         """
         Executes a key shortcut combination (e.g. 'ctrl+s', 'ctrl+shift+s', 'alt+tab').
-        Presses keys down in sequence, then releases in reverse sequence.
+        Presses keys down in sequence, checks return values, then releases in reverse sequence.
         """
         if not cls.is_available() or not combo:
             return False
@@ -429,29 +627,36 @@ class Win32Driver:
         for vk in vk_codes:
             inp = INPUT(type=INPUT_KEYBOARD)
             inp.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
-            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+            ret = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+            if ret != 1:
+                logger.warning("SendInput key-down failed for vk 0x%02X", vk)
+                return False
             time.sleep(0.01)
 
         time.sleep(0.05)
 
         # 2. Release all keys in reverse order
+        all_released = True
         for vk in reversed(vk_codes):
             inp = INPUT(type=INPUT_KEYBOARD)
             inp.union.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
-            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+            ret = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+            if ret != 1:
+                logger.warning("SendInput key-up failed for vk 0x%02X", vk)
+                all_released = False
             time.sleep(0.01)
 
-        return True
+        return all_released
 
     @classmethod
     def clear_text(cls) -> bool:
         """Clears text in the active control by sending Ctrl+A then Backspace."""
         if not cls.is_available():
             return False
-        cls.hotkey("ctrl+a")
+        if not cls.hotkey("ctrl+a"):
+            return False
         time.sleep(0.02)
-        cls.press_key("backspace")
-        return True
+        return cls.press_key("backspace")
 
     # -------------------------------------------------------------
     # Mouse Automation (SendInput / SetCursorPos)
@@ -470,7 +675,8 @@ class Win32Driver:
             return False
         user32 = ctypes.windll.user32
         if x is not None and y is not None:
-            user32.SetCursorPos(int(x), int(y))
+            if not user32.SetCursorPos(int(x), int(y)):
+                return False
 
         inp_down = INPUT(type=INPUT_MOUSE)
         inp_down.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTDOWN, time=0, dwExtraInfo=0)
@@ -478,9 +684,13 @@ class Win32Driver:
         inp_up = INPUT(type=INPUT_MOUSE)
         inp_up.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTUP, time=0, dwExtraInfo=0)
 
-        user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(INPUT))
+        ret_down = user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(INPUT))
+        if ret_down != 1:
+            return False
         time.sleep(0.03)
-        user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
+        ret_up = user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
+        if ret_up != 1:
+            return False
         return True
 
     @classmethod
@@ -488,10 +698,10 @@ class Win32Driver:
         """Dispatches two rapid left mouse clicks."""
         if not cls.is_available():
             return False
-        cls.mouse_click(x, y)
+        if not cls.mouse_click(x, y):
+            return False
         time.sleep(0.05)
-        cls.mouse_click(x, y)
-        return True
+        return cls.mouse_click(x, y)
 
     @classmethod
     def mouse_right_click(cls, x: Optional[int] = None, y: Optional[int] = None) -> bool:
@@ -500,7 +710,8 @@ class Win32Driver:
             return False
         user32 = ctypes.windll.user32
         if x is not None and y is not None:
-            user32.SetCursorPos(int(x), int(y))
+            if not user32.SetCursorPos(int(x), int(y)):
+                return False
 
         inp_down = INPUT(type=INPUT_MOUSE)
         inp_down.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_RIGHTDOWN, time=0, dwExtraInfo=0)
@@ -508,9 +719,13 @@ class Win32Driver:
         inp_up = INPUT(type=INPUT_MOUSE)
         inp_up.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_RIGHTUP, time=0, dwExtraInfo=0)
 
-        user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(INPUT))
+        ret_down = user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(INPUT))
+        if ret_down != 1:
+            return False
         time.sleep(0.03)
-        user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
+        ret_up = user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
+        if ret_up != 1:
+            return False
         return True
 
     @classmethod
@@ -524,8 +739,8 @@ class Win32Driver:
 
         inp = INPUT(type=INPUT_MOUSE)
         inp.union.mi = MOUSEINPUT(dx=0, dy=0, mouseData=delta, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0)
-        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-        return True
+        ret = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        return ret == 1
 
     # -------------------------------------------------------------
     # Clipboard Integration
@@ -586,8 +801,13 @@ class Win32Driver:
             return False
 
         try:
-            user32.EmptyClipboard()
-            user32.SetClipboardData(CF_UNICODETEXT, h_global)
+            if not user32.EmptyClipboard():
+                kernel32.GlobalFree(h_global)
+                return False
+            h_res = user32.SetClipboardData(CF_UNICODETEXT, h_global)
+            if not h_res:
+                kernel32.GlobalFree(h_global)
+                return False
             return True
         finally:
             user32.CloseClipboard()
@@ -620,29 +840,31 @@ class Win32Driver:
 
             # Get desktop DC and create compatible memory DC
             hdc_screen = user32.GetDC(0)
+            if not hdc_screen:
+                return None
+
             hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+            if not hdc_mem:
+                user32.ReleaseDC(0, hdc_screen)
+                return None
+
             hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, width, height)
+            if not hbmp:
+                gdi32.DeleteDC(hdc_mem)
+                user32.ReleaseDC(0, hdc_screen)
+                return None
+
             h_old_bmp = gdi32.SelectObject(hdc_mem, hbmp)
 
             # Copy screen pixels to bitmap
             SRCCOPY = 0x00CC0020
-            gdi32.BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, SRCCOPY)
-
-            # Retrieve bitmap bits into byte buffer
-            class BITMAPINFOHEADER(ctypes.Structure):
-                _fields_ = [
-                    ("biSize", wintypes.DWORD),
-                    ("biWidth", wintypes.LONG),
-                    ("biHeight", wintypes.LONG),
-                    ("biPlanes", wintypes.WORD),
-                    ("biBitCount", wintypes.WORD),
-                    ("biCompression", wintypes.DWORD),
-                    ("biSizeImage", wintypes.DWORD),
-                    ("biXPelsPerMeter", wintypes.LONG),
-                    ("biYPelsPerMeter", wintypes.LONG),
-                    ("biClrUsed", wintypes.DWORD),
-                    ("biClrImportant", wintypes.DWORD),
-                ]
+            blt_res = gdi32.BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, SRCCOPY)
+            if not blt_res:
+                gdi32.SelectObject(hdc_mem, h_old_bmp)
+                gdi32.DeleteObject(hbmp)
+                gdi32.DeleteDC(hdc_mem)
+                user32.ReleaseDC(0, hdc_screen)
+                return None
 
             bih = BITMAPINFOHEADER()
             bih.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -658,13 +880,17 @@ class Win32Driver:
             bih.biSizeImage = image_size
 
             buf = ctypes.create_string_buffer(image_size)
-            gdi32.GetDIBits(hdc_mem, hbmp, 0, height, buf, ctypes.byref(bih), 0)
+            lines_copied = gdi32.GetDIBits(hdc_mem, hbmp, 0, height, buf, ctypes.byref(bih), 0)
 
             # Clean up GDI handles
             gdi32.SelectObject(hdc_mem, h_old_bmp)
             gdi32.DeleteObject(hbmp)
             gdi32.DeleteDC(hdc_mem)
             user32.ReleaseDC(0, hdc_screen)
+
+            if lines_copied != height:
+                logger.warning("GetDIBits failed to copy all scan lines (%d != %d)", lines_copied, height)
+                return None
 
             # Construct BMP file header
             bf_type = 0x4D42  # 'BM'
@@ -677,7 +903,6 @@ class Win32Driver:
                 bih.biXPelsPerMeter, bih.biYPelsPerMeter, bih.biClrUsed, bih.biClrImportant
             )
 
-            # If path ends in .png, we can save BMP bytes or adjust path
             target_file = destination_path if destination_path.endswith(".bmp") else destination_path.rsplit(".", 1)[0] + ".bmp"
             with open(target_file, "wb") as f:
                 f.write(file_header)

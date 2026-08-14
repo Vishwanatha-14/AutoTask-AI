@@ -441,15 +441,43 @@ class UIAutomator:
         text_val = parameters.get("value") or parameters.get("text") or parameters.get("entered_value") or ""
         
         if self.is_real_windows_enabled:
-            # If target specified, try to focus it
+            # If target specified, try to focus it. If not found, fail immediately.
             if target_element:
                 coords = Win32Driver.find_child_element(None, target_element)
                 if coords:
-                    Win32Driver.mouse_click(coords[0], coords[1])
+                    if not Win32Driver.mouse_click(coords[0], coords[1]):
+                        return AutomatorResult(
+                            status="failed",
+                            simulated=False,
+                            action="type_text",
+                            target=target_element,
+                            parameters=self._sanitize_params(parameters),
+                            detail=f"Failed to focus target UI element '{target_element}'.",
+                            error=f"Focus failed on '{target_element}'"
+                        )
                     time.sleep(0.05)
+                else:
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="type_text",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail=f"Target UI element '{target_element}' could not be located in active window.",
+                        error=f"UI element '{target_element}' not found."
+                    )
 
             if parameters.get("clear_first"):
-                Win32Driver.clear_text()
+                if not Win32Driver.clear_text():
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="type_text",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail="Failed to clear text prior to typing.",
+                        error="Clear text failed."
+                    )
                 time.sleep(0.02)
 
             if Win32Driver.type_text(str(text_val)):
@@ -494,8 +522,27 @@ class UIAutomator:
             if target_element:
                 coords = Win32Driver.find_child_element(None, target_element)
                 if coords:
-                    Win32Driver.mouse_click(coords[0], coords[1])
+                    if not Win32Driver.mouse_click(coords[0], coords[1]):
+                        return AutomatorResult(
+                            status="failed",
+                            simulated=False,
+                            action="clear_text",
+                            target=target_element,
+                            parameters=self._sanitize_params(parameters),
+                            detail=f"Failed to focus target UI element '{target_element}'.",
+                            error=f"Focus failed on '{target_element}'"
+                        )
                     time.sleep(0.05)
+                else:
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="clear_text",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail=f"Target UI element '{target_element}' could not be located in active window.",
+                        error=f"UI element '{target_element}' not found."
+                    )
 
             if Win32Driver.clear_text():
                 return AutomatorResult(
@@ -505,6 +552,16 @@ class UIAutomator:
                     target=target_element,
                     parameters=self._sanitize_params(parameters),
                     detail="Cleared text in active control via native Ctrl+A + Backspace."
+                )
+            else:
+                return AutomatorResult(
+                    status="failed",
+                    simulated=False,
+                    action="clear_text",
+                    target=target_element,
+                    parameters=self._sanitize_params(parameters),
+                    detail="Failed to clear text via SendInput.",
+                    error="Clear text SendInput error."
                 )
 
         time.sleep(0.05)
@@ -538,7 +595,7 @@ class UIAutomator:
                     action="press_key",
                     target=target_element,
                     parameters=self._sanitize_params(parameters),
-                    detail=f"Unsupported virtual key name: '{key_val}'.",
+                    detail=f"Unsupported or failed virtual key: '{key_val}'.",
                     error=f"Unsupported key: {key_val}"
                 )
 
@@ -597,20 +654,75 @@ class UIAutomator:
             # 1. Trigger Save dialog if not already open
             dialog_hwnd = Win32Driver.find_window("Save") or Win32Driver.find_window("Save As")
             if not dialog_hwnd:
-                Win32Driver.hotkey("ctrl+s")
-                time.sleep(0.8)
-                dialog_hwnd = Win32Driver.find_window("Save") or Win32Driver.find_window("Save As")
+                if not Win32Driver.hotkey("ctrl+s"):
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="save_file",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail="Failed to send Ctrl+S shortcut to open save dialog.",
+                        error="Ctrl+S SendInput failed."
+                    )
+                for _ in range(15):
+                    time.sleep(0.1)
+                    dialog_hwnd = Win32Driver.find_window("Save") or Win32Driver.find_window("Save As")
+                    if dialog_hwnd:
+                        break
 
             if dialog_hwnd:
-                Win32Driver.activate_window(dialog_hwnd)
-                time.sleep(0.2)
-                # Type the filepath into the dialog and press Enter
-                Win32Driver.clear_text()
-                Win32Driver.type_text(str(filepath))
+                if not Win32Driver.activate_window(dialog_hwnd):
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="save_file",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail=f"Failed to activate save dialog window (hwnd: {dialog_hwnd}).",
+                        error="Activate save dialog failed."
+                    )
                 time.sleep(0.1)
-                Win32Driver.press_key("enter")
-                time.sleep(0.3)
+                
+                edit_coords = Win32Driver.find_child_element(dialog_hwnd, "edit") or Win32Driver.find_child_element(dialog_hwnd, "file name")
+                if edit_coords:
+                    Win32Driver.mouse_click(edit_coords[0], edit_coords[1])
+                    time.sleep(0.05)
 
+                if not Win32Driver.clear_text():
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="save_file",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail="Failed to clear existing filename in save dialog.",
+                        error="Clear text in save dialog failed."
+                    )
+
+                if not Win32Driver.type_text(str(filepath)):
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="save_file",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail=f"Failed to type filepath '{filepath}' into save dialog.",
+                        error="Type filepath failed."
+                    )
+
+                time.sleep(0.1)
+                if not Win32Driver.press_key("enter"):
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="save_file",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail="Failed to submit save dialog via Enter key.",
+                        error="Enter key SendInput failed."
+                    )
+
+                time.sleep(0.3)
                 return AutomatorResult(
                     status="success",
                     simulated=False,
@@ -645,19 +757,58 @@ class UIAutomator:
             if target_element:
                 coords = Win32Driver.find_child_element(None, target_element)
                 if coords:
-                    Win32Driver.mouse_click(coords[0], coords[1])
+                    if not Win32Driver.mouse_click(coords[0], coords[1]):
+                        return AutomatorResult(
+                            status="failed",
+                            simulated=False,
+                            action="copy_data",
+                            target=target_element,
+                            parameters=self._sanitize_params(parameters),
+                            detail=f"Failed to focus target UI element '{target_element}'.",
+                            error=f"Focus failed on '{target_element}'"
+                        )
                     time.sleep(0.05)
+                else:
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="copy_data",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail=f"Target UI element '{target_element}' could not be located in active window.",
+                        error=f"UI element '{target_element}' not found."
+                    )
 
-            Win32Driver.hotkey("ctrl+c")
+            if not Win32Driver.hotkey("ctrl+c"):
+                return AutomatorResult(
+                    status="failed",
+                    simulated=False,
+                    action="copy_data",
+                    target=target_element,
+                    parameters=self._sanitize_params(parameters),
+                    detail="Failed to send Ctrl+C shortcut.",
+                    error="Ctrl+C SendInput failed."
+                )
             time.sleep(0.1)
             clip_text = Win32Driver.get_clipboard_text()
+            if clip_text is None:
+                return AutomatorResult(
+                    status="failed",
+                    simulated=False,
+                    action="copy_data",
+                    target=target_element,
+                    parameters=self._sanitize_params(parameters),
+                    detail="Failed to retrieve copied data from Windows clipboard.",
+                    error="Clipboard read failed."
+                )
+
             return AutomatorResult(
                 status="success",
                 simulated=False,
                 action="copy_data",
                 target=target_element,
                 parameters=self._sanitize_params(parameters),
-                detail=f"Dispatched native copy (Ctrl+C). Clipboard updated ({len(clip_text or '')} chars)."
+                detail=f"Dispatched native copy (Ctrl+C). Clipboard updated ({len(clip_text)} chars)."
             )
 
         time.sleep(0.05)
@@ -676,14 +827,52 @@ class UIAutomator:
             if target_element:
                 coords = Win32Driver.find_child_element(None, target_element)
                 if coords:
-                    Win32Driver.mouse_click(coords[0], coords[1])
+                    if not Win32Driver.mouse_click(coords[0], coords[1]):
+                        return AutomatorResult(
+                            status="failed",
+                            simulated=False,
+                            action="paste_data",
+                            target=target_element,
+                            parameters=self._sanitize_params(parameters),
+                            detail=f"Failed to focus target UI element '{target_element}'.",
+                            error=f"Focus failed on '{target_element}'"
+                        )
                     time.sleep(0.05)
+                else:
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="paste_data",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail=f"Target UI element '{target_element}' could not be located in active window.",
+                        error=f"UI element '{target_element}' not found."
+                    )
 
             if val is not None:
-                Win32Driver.set_clipboard_text(str(val))
+                if not Win32Driver.set_clipboard_text(str(val)):
+                    return AutomatorResult(
+                        status="failed",
+                        simulated=False,
+                        action="paste_data",
+                        target=target_element,
+                        parameters=self._sanitize_params(parameters),
+                        detail="Failed to update Windows clipboard before paste.",
+                        error="Set clipboard text failed."
+                    )
                 time.sleep(0.05)
 
-            Win32Driver.hotkey("ctrl+v")
+            if not Win32Driver.hotkey("ctrl+v"):
+                return AutomatorResult(
+                    status="failed",
+                    simulated=False,
+                    action="paste_data",
+                    target=target_element,
+                    parameters=self._sanitize_params(parameters),
+                    detail="Failed to send Ctrl+V shortcut.",
+                    error="Ctrl+V SendInput failed."
+                )
+
             return AutomatorResult(
                 status="success",
                 simulated=False,

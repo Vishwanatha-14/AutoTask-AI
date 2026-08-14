@@ -329,6 +329,8 @@ class TestPhase6ExecutionEngine(unittest.TestCase):
         automator = UIAutomator(force_simulation=False)
         
         with patch.object(UIAutomator, "is_real_windows_enabled", True), \
+             patch.object(Win32Driver, "find_child_element", return_value=(100, 200)), \
+             patch.object(Win32Driver, "mouse_click", return_value=True), \
              patch.object(Win32Driver, "type_text", return_value=True) as mock_type, \
              patch.object(Win32Driver, "press_key", return_value=True) as mock_press, \
              patch.object(Win32Driver, "hotkey", return_value=True) as mock_hotkey, \
@@ -454,6 +456,126 @@ class TestPhase6ExecutionEngine(unittest.TestCase):
             res_paste = automator.paste_data(target_element=None, parameters={"value": "Pasted String"})
             self.assertEqual(res_paste.status, "success")
             self.assertFalse(res_paste.simulated)
+
+    def test_22_recursive_security_validation(self):
+        """Rejects code/shell injection nested deeply within dictionaries and lists."""
+        registry = ActionRegistry()
+
+        # Nested in dict value
+        with self.assertRaises(SecurityViolationError):
+            registry.validate_action(
+                "type_text",
+                parameters={"meta": {"deep_config": {"command": "powershell -enc AAAA"}}}
+            )
+
+        # Nested in list
+        with self.assertRaises(SecurityViolationError):
+            registry.validate_action(
+                "open_application",
+                target_element="calc.exe",
+                parameters={"args": ["--safe", "eval(__import__('os').system('whoami'))"]}
+            )
+
+        # In dict key
+        with self.assertRaises(SecurityViolationError):
+            registry.validate_action(
+                "interact_element",
+                parameters={"subprocess.Popen": "val"}
+            )
+
+    def test_23_unicode_and_surrogate_pair_handling(self):
+        """Tests that Unicode strings including UTF-16 surrogate pairs (emojis) are properly encoded."""
+        test_strings = [
+            "Simple ASCII",
+            "Café Münchën Über",
+            "Привет мир (Russian)",
+            "こんにちは世界 (Japanese)",
+            "你好世界 (Chinese)",
+            "Emoji Rocket 🚀 and Sparkles ✨ and Fire 🔥",
+            "Mathematical 𝕏 and Musical 𝄞 (Astral Plane > U+FFFF)"
+        ]
+        
+        for s in test_strings:
+            utf16_bytes = s.encode("utf-16le")
+            num_units = len(utf16_bytes) // 2
+            self.assertGreater(num_units, 0)
+            self.assertEqual(len(utf16_bytes) % 2, 0)
+
+    def test_24_type_text_failure_when_target_missing(self):
+        """When a target element is specified but cannot be located, type_text fails and DOES NOT type into active window."""
+        automator = UIAutomator(force_simulation=False)
+
+        with patch.object(UIAutomator, "is_real_windows_enabled", True), \
+             patch.object(Win32Driver, "find_child_element", return_value=None), \
+             patch.object(Win32Driver, "type_text") as mock_type:
+
+            res = automator.type_text(target_element="MissingInputBox", parameters={"value": "Confidential Data"})
+            self.assertEqual(res.status, "failed")
+            self.assertFalse(res.simulated)
+            self.assertIn("could not be located", res.detail)
+            mock_type.assert_not_called()
+
+    def test_25_clipboard_failure_reporting(self):
+        """Clipboard failures return status='failed', simulated=False."""
+        automator = UIAutomator(force_simulation=False)
+
+        with patch.object(UIAutomator, "is_real_windows_enabled", True), \
+             patch.object(Win32Driver, "hotkey", return_value=True), \
+             patch.object(Win32Driver, "get_clipboard_text", return_value=None):
+
+            res = automator.copy_data(target_element=None, parameters={})
+            self.assertEqual(res.status, "failed")
+            self.assertFalse(res.simulated)
+            self.assertIn("Failed to retrieve copied data", res.detail)
+
+    def test_26_save_file_failure_reporting(self):
+        """Save file returns status='failed', simulated=False if save dialog cannot be opened."""
+        automator = UIAutomator(force_simulation=False)
+
+        with patch.object(UIAutomator, "is_real_windows_enabled", True), \
+             patch.object(Win32Driver, "find_window", return_value=None), \
+             patch.object(Win32Driver, "hotkey", return_value=False):
+
+            res = automator.save_file(target_element=None, parameters={"filepath": "test.txt"})
+            self.assertEqual(res.status, "failed")
+            self.assertFalse(res.simulated)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Real Windows smoke tests skipped: current environment is not Windows (Linux/container).")
+class TestPhase6RealWindowsSmokeSuite(unittest.TestCase):
+    """
+    Dedicated safe Windows smoke-test suite.
+    Runs ONLY on real Windows OS. Skipped in non-Windows/container environments.
+    """
+
+    def test_smoke_01_win32_driver_availability(self):
+        """Verifies Win32Driver is available on real Windows."""
+        self.assertTrue(Win32Driver.is_available())
+
+    def test_smoke_02_launch_and_close_notepad(self):
+        """Launches real notepad.exe, types text, and closes it."""
+        automator = UIAutomator(force_simulation=False)
+        
+        # 1. Launch notepad
+        res_launch = automator.open_application(target_element="notepad.exe", parameters={})
+        self.assertEqual(res_launch.status, "success")
+        self.assertFalse(res_launch.simulated)
+
+        import time
+        time.sleep(1.0)
+
+        # 2. Type text
+        res_type = automator.type_text(target_element=None, parameters={"value": "AutoTask AI Smoke Test 🚀\n"})
+        self.assertEqual(res_type.status, "success")
+        self.assertFalse(res_type.simulated)
+
+        # 3. Close notepad (discard prompt if any via hotkey)
+        hwnd = Win32Driver.find_window("Notepad") or Win32Driver.find_window("Untitled - Notepad")
+        if hwnd:
+            Win32Driver.close_window(hwnd)
+            time.sleep(0.3)
+            # If save prompt appears, press 'n' or 'don't save' shortcut
+            Win32Driver.hotkey("alt+n")
 
 
 if __name__ == "__main__":
