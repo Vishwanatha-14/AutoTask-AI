@@ -1,0 +1,219 @@
+/**
+ * AutoTask AI Backend API & WebSocket Service
+ */
+
+export interface AgentStatus {
+  state: string; // idle, observing, executing, paused, error
+  emergency_stop: boolean;
+  pause_learning: boolean;
+  active_workflow_id: string | null;
+  events_captured_count: number;
+  detected_workflows_count: number;
+  approved_workflows_count: number;
+}
+
+export interface WorkflowStep {
+  id: string;
+  workflow_id: string;
+  step_order: number;
+  action_name: string;
+  target_element: string;
+  parameters: Record<string, any>;
+  expected_result?: string;
+  verification_type?: string;
+  timeout_sec: number;
+}
+
+export interface Workflow {
+  id: string;
+  name: string;
+  intent: string;
+  frequency: number;
+  success_rate: number;
+  confidence_score: number;
+  risk_level: 'low' | 'medium' | 'high';
+  approval_status: 'pending' | 'approved' | 'rejected' | 'ignored';
+  trigger_type: string;
+  trigger_config: Record<string, any>;
+  created_at?: string;
+  steps: WorkflowStep[];
+}
+
+export interface SemanticEvent {
+  id: string;
+  event_id: string;
+  timestamp: string;
+  application: string;
+  window_title: string;
+  action_type: string;
+  element_name: string;
+  element_type: string;
+  context: Record<string, any>;
+  sensitivity: string;
+}
+
+export interface AuditLog {
+  id: string;
+  timestamp: string;
+  event_type: string;
+  actor: string;
+  details: string;
+  severity: 'info' | 'warning' | 'critical';
+}
+
+const API_BASE = '/api/agent';
+
+export const agentApi = {
+  async getStatus(): Promise<AgentStatus> {
+    const res = await fetch(`${API_BASE}/status`);
+    if (!res.ok) throw new Error('Failed to fetch status');
+    return res.json();
+  },
+
+  async startObservation(): Promise<{ status: string; state: string }> {
+    const res = await fetch(`${API_BASE}/start`, { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to start observation');
+    return res.json();
+  },
+
+  async pauseObservation(): Promise<{ status: string; state: string }> {
+    const res = await fetch(`${API_BASE}/pause`, { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to pause agent');
+    return res.json();
+  },
+
+  async emergencyStop(): Promise<{ status: string; state: string }> {
+    const res = await fetch(`${API_BASE}/stop`, { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to trigger emergency stop');
+    return res.json();
+  },
+
+  async resetEmergencyStop(): Promise<{ status: string; state: string }> {
+    const res = await fetch(`${API_BASE}/reset-emergency-stop`, { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to reset emergency stop');
+    return res.json();
+  },
+
+  async listWorkflows(statusFilter?: string): Promise<Workflow[]> {
+    const url = statusFilter ? `${API_BASE}/workflows?status=${statusFilter}` : `${API_BASE}/workflows`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Failed to fetch workflows');
+    return res.json();
+  },
+
+  async mineWorkflows(): Promise<Workflow[]> {
+    const res = await fetch(`${API_BASE}/mine-workflows`, { method: 'POST' });
+    if (!res.ok) throw new Error('Failed to mine workflows');
+    return res.json();
+  },
+
+  async approveWorkflow(id: string): Promise<{ status: string; message: string; workflow_id: string }> {
+    const res = await fetch(`${API_BASE}/workflows/${id}/approve`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to approve workflow' }));
+      throw new Error(err.detail || 'Failed to approve workflow');
+    }
+    return res.json();
+  },
+
+  async rejectWorkflow(id: string): Promise<{ status: string; message: string; workflow_id: string }> {
+    const res = await fetch(`${API_BASE}/workflows/${id}/reject`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to reject workflow' }));
+      throw new Error(err.detail || 'Failed to reject workflow');
+    }
+    return res.json();
+  },
+
+  async executeWorkflow(id: string): Promise<{ status: string; message: string; execution_id?: string; workflow_id: string; execution_status?: string; results?: any[] }> {
+    const res = await fetch(`${API_BASE}/workflows/${id}/execute`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to execute workflow' }));
+      throw new Error(err.detail || 'Failed to execute workflow');
+    }
+    return res.json();
+  },
+
+  async generateReport(stats?: any): Promise<string> {
+    const res = await fetch(`${API_BASE}/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(stats || {})
+    });
+    if (!res.ok) throw new Error('Failed to generate report');
+    const data = await res.json();
+    return data.report || 'Failed to generate report.';
+  },
+
+  async planCandidateWorkflow(candidate: any): Promise<any> {
+    const res = await fetch(`${API_BASE}/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(candidate)
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to plan workflow' }));
+      throw new Error(err.detail || 'Failed to plan workflow');
+    }
+    const data = await res.json();
+    return data.plan;
+  },
+
+  async getSemanticEvents(): Promise<SemanticEvent[]> {
+    const res = await fetch(`${API_BASE}/semantic-events`);
+    if (!res.ok) throw new Error('Failed to fetch semantic events');
+    return res.json();
+  },
+
+  async getAuditLogs(): Promise<AuditLog[]> {
+    const res = await fetch(`${API_BASE}/audit-logs`);
+    if (!res.ok) throw new Error('Failed to fetch audit logs');
+    return res.json();
+  },
+
+  async getPrivacySettings(): Promise<any> {
+    const res = await fetch(`${API_BASE}/privacy-settings`);
+    if (!res.ok) throw new Error('Failed to fetch privacy settings');
+    return res.json();
+  }
+};
+
+export interface WebSocketEventMessage {
+  type: string;
+  data: any;
+}
+
+/**
+ * WebSocket helper for real-time telemetry streaming
+ */
+export function connectAgentWebSocket(onMessage: (event: WebSocketEventMessage) => void): () => void {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${protocol}//${window.location.host}/ws/agent`;
+
+  let socket: WebSocket | null = new WebSocket(wsUrl);
+
+  socket.onmessage = (event) => {
+    try {
+      const parsed = JSON.parse(event.data);
+      if (parsed && typeof parsed === 'object') {
+        const normalized: WebSocketEventMessage = {
+          type: parsed.type || parsed.event || '',
+          data: parsed.data !== undefined ? parsed.data : parsed
+        };
+        onMessage(normalized);
+      }
+    } catch (err) {
+      console.error('WebSocket parse error:', err);
+    }
+  };
+
+  socket.onerror = (err) => {
+    console.warn('WebSocket connection error:', err);
+  };
+
+  return () => {
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.close();
+    }
+  };
+}
