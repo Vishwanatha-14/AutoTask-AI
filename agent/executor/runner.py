@@ -89,7 +89,13 @@ class WorkflowRunner:
                 driver_result
             )
 
-            step_status = "success" if (driver_result.get("status") == "success" and verified) else "failed"
+            if driver_result.get("status") == "simulated":
+                step_status = "simulated"
+            elif driver_result.get("status") == "success" and verified:
+                step_status = "success"
+            else:
+                step_status = "failed"
+
             if step_status == "failed":
                 overall_status = "failed"
 

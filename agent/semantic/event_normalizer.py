@@ -36,6 +36,8 @@ class EventNormalizer:
         context = sanitized_data.get("context", {})
         if sanitized_data.get("value"):
             context["entered_value"] = sanitized_data["value"]
+        if getattr(raw_event, "is_simulated", False):
+            context["is_simulated"] = True
 
         return SemanticEvent(
             event_id=event_id,

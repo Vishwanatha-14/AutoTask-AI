@@ -107,22 +107,56 @@ export const agentApi = {
     return res.json();
   },
 
-  async approveWorkflow(id: string): Promise<Workflow> {
+  async approveWorkflow(id: string): Promise<{ status: string; message: string; workflow_id: string }> {
     const res = await fetch(`${API_BASE}/workflows/${id}/approve`, { method: 'POST' });
-    if (!res.ok) throw new Error('Failed to approve workflow');
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to approve workflow' }));
+      throw new Error(err.detail || 'Failed to approve workflow');
+    }
     return res.json();
   },
 
-  async rejectWorkflow(id: string): Promise<Workflow> {
+  async rejectWorkflow(id: string): Promise<{ status: string; message: string; workflow_id: string }> {
     const res = await fetch(`${API_BASE}/workflows/${id}/reject`, { method: 'POST' });
-    if (!res.ok) throw new Error('Failed to reject workflow');
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to reject workflow' }));
+      throw new Error(err.detail || 'Failed to reject workflow');
+    }
     return res.json();
   },
 
-  async executeWorkflow(id: string): Promise<any> {
+  async executeWorkflow(id: string): Promise<{ status: string; message: string; execution_id?: string; workflow_id: string; execution_status?: string; results?: any[] }> {
     const res = await fetch(`${API_BASE}/workflows/${id}/execute`, { method: 'POST' });
-    if (!res.ok) throw new Error('Failed to execute workflow');
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to execute workflow' }));
+      throw new Error(err.detail || 'Failed to execute workflow');
+    }
     return res.json();
+  },
+
+  async generateReport(stats?: any): Promise<string> {
+    const res = await fetch(`${API_BASE}/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(stats || {})
+    });
+    if (!res.ok) throw new Error('Failed to generate report');
+    const data = await res.json();
+    return data.report || 'Failed to generate report.';
+  },
+
+  async planCandidateWorkflow(candidate: any): Promise<any> {
+    const res = await fetch(`${API_BASE}/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(candidate)
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to plan workflow' }));
+      throw new Error(err.detail || 'Failed to plan workflow');
+    }
+    const data = await res.json();
+    return data.plan;
   },
 
   async getSemanticEvents(): Promise<SemanticEvent[]> {
@@ -149,7 +183,7 @@ export const agentApi = {
  */
 export function connectAgentWebSocket(onMessage: (event: { event: string; data: any }) => void): () => void {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${protocol}//${window.location.host}/ws`;
+  const wsUrl = `${protocol}//${window.location.host}/ws/agent`;
 
   let socket: WebSocket | null = new WebSocket(wsUrl);
 

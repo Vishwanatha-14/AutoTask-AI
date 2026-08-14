@@ -15,7 +15,8 @@ class RawUIEvent:
         element_type: Optional[str] = None,
         value: Optional[str] = None,
         position: Optional[list] = None,
-        context: Optional[Dict[str, Any]] = None
+        context: Optional[Dict[str, Any]] = None,
+        is_simulated: bool = False
     ):
         self.timestamp = datetime.utcnow().isoformat()
         self.event_type = event_type
@@ -27,12 +28,19 @@ class RawUIEvent:
         self.value = value
         self.position = position or [0, 0]
         self.context = context or {}
+        self.is_simulated = is_simulated
 
 class InputListener:
-    """Captures user input actions on desktop UI components."""
+    """
+    Event stream listener for desktop UI components.
+    
+    NOTE: Currently operating in simulation/test event dispatch mode.
+    Low-level OS keyboard/mouse hook capture belongs to the dedicated native observer module.
+    """
     def __init__(self, callback: Optional[Callable[[RawUIEvent], None]] = None):
         self.callback = callback
         self._is_listening = False
+
 
     def start(self):
         self._is_listening = True

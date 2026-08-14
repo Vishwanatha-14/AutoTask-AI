@@ -54,7 +54,7 @@ class ExecutionResult(BaseModel):
     id: str
     execution_id: str
     step_id: str
-    status: Literal["success", "failed", "retried", "skipped"]
+    status: Literal["success", "failed", "retried", "skipped", "simulated"]
     error_message: Optional[str] = None
     verification_passed: bool = True
     screenshot_path: Optional[str] = None

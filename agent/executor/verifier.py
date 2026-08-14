@@ -17,8 +17,14 @@ class StepVerifier:
             return True, "No explicit verification criteria required."
 
         status = execution_result.get("status")
+        is_simulated = execution_result.get("simulated", False) or status == "simulated"
+        
+        if is_simulated:
+            logger.info("StepVerifier: Action was simulated. Real UI state was NOT inspected.")
+            return False, f"Simulated verification: Real UI state inspection was not performed for criteria '{expected_result}'."
+
         if status != "success":
-            return False, f"Step execution failed: {execution_result.get('detail')}"
+            return False, f"Step execution failed or incomplete: {execution_result.get('detail')}"
 
         # Check verification types
         v_type = (verification_type or "ui_state").lower()

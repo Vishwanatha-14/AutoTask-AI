@@ -61,13 +61,20 @@ async def execute_workflow(workflow_id: str):
     if not wf:
         raise HTTPException(status_code=404, detail=f"Workflow {workflow_id} not found")
     
-    # Run workflow execution asynchronously
+    if wf.approval_status != "approved":
+        raise HTTPException(status_code=400, detail=f"Execution blocked: Workflow '{wf.name}' is not approved (current status: '{wf.approval_status}'). Please approve the workflow first.")
+
+    # Run workflow execution with strict guardrail verification
     execution = await WorkflowRunner.run_workflow(
         workflow_id=workflow_id,
         trigger_reason="Manual API trigger from UI",
-        risk_approved=True
+        risk_approved=False
     )
     
+    if execution.status == "failed":
+        first_err = execution.results[0].error_message if execution.results else "Execution blocked or failed safety validation."
+        raise HTTPException(status_code=400, detail=f"Execution failed: {first_err}")
+
     return {
         "status": "ok",
         "message": f"Execution for '{wf.name}' completed with status '{execution.status}'.",

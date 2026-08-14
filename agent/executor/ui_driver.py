@@ -30,14 +30,16 @@ class UIDriver:
         
         if "open" in action or "launch" in action:
             return {
-                "status": "success",
+                "status": "simulated",
+                "simulated": True,
                 "action": action_name,
                 "target": target_element,
-                "detail": f"Successfully launched {target_element or 'Application'}"
+                "detail": f"Simulated application launch for '{target_element or 'Application'}'"
             }
         elif "click" in action or "choose" in action:
             return {
-                "status": "success",
+                "status": "simulated",
+                "simulated": True,
                 "action": action_name,
                 "target": target_element,
                 "detail": f"Simulated UI click on control '{target_element}'"
@@ -45,22 +47,26 @@ class UIDriver:
         elif "type" in action or "input" in action:
             text = parameters.get("value") or parameters.get("entered_value") or "Sample Input"
             return {
-                "status": "success",
+                "status": "simulated",
+                "simulated": True,
                 "action": action_name,
                 "target": target_element,
-                "detail": f"Typed text into '{target_element}'"
+                "detail": f"Simulated text typing into '{target_element}'"
             }
         elif "save" in action:
             return {
-                "status": "success",
+                "status": "simulated",
+                "simulated": True,
                 "action": action_name,
                 "target": target_element,
-                "detail": f"Triggered file save action for '{target_element}'"
+                "detail": f"Simulated file save action for '{target_element}'"
             }
         else:
             return {
-                "status": "success",
+                "status": "simulated",
+                "simulated": True,
                 "action": action_name,
                 "target": target_element,
-                "detail": f"Executed UI interaction for '{target_element}'"
+                "detail": f"Simulated UI interaction for '{target_element}'"
             }
+

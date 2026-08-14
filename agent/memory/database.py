@@ -129,7 +129,7 @@ def init_db():
         id TEXT PRIMARY KEY,
         execution_id TEXT NOT NULL,
         step_id TEXT NOT NULL,
-        status TEXT CHECK(status IN ('success', 'failed', 'retried', 'skipped')) NOT NULL,
+        status TEXT CHECK(status IN ('success', 'failed', 'retried', 'skipped', 'simulated')) NOT NULL,
         error_message TEXT,
         verification_passed INTEGER DEFAULT 0,
         screenshot_path TEXT,
@@ -137,6 +137,7 @@ def init_db():
         FOREIGN KEY(execution_id) REFERENCES workflow_executions(id) ON DELETE CASCADE
     );
     """)
+
     
     # User preferences table
     cursor.execute("""

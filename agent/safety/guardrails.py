@@ -31,24 +31,13 @@ class ExecutionGuardrails:
                 return False, f"Execution blocked: Target application or element '{step.target_element}' is in privacy blocklist."
 
         # 4. User Approval & High Risk Check
-        if user_override:
-            AuditLogger.log_event("EXECUTION_AUTHORIZED", "User", {"workflow_id": workflow.id, "method": "Manual User Override"}, severity="info")
-            return True, "Execution authorized via direct manual user trigger."
+        if workflow.approval_status != "approved":
+            AuditLogger.log_event("EXECUTION_BLOCKED", "Guardrails", {"workflow_id": workflow.id, "reason": f"Workflow is unapproved (status: {workflow.approval_status})"}, severity="warning")
+            return False, f"Execution blocked: Workflow requires explicit user approval (current status: '{workflow.approval_status}'). High confidence alone does not authorize execution."
 
-        if workflow.risk_level == "high":
-            AuditLogger.log_event("EXECUTION_BLOCKED", "Guardrails", {"workflow_id": workflow.id, "reason": "High risk workflow requires manual user approval"}, severity="warning")
-            return False, "Execution blocked: High-risk workflows require explicit manual user approval."
+        if workflow.risk_level == "high" and not user_override:
+            AuditLogger.log_event("EXECUTION_BLOCKED", "Guardrails", {"workflow_id": workflow.id, "reason": "High risk workflow requires manual user override"}, severity="warning")
+            return False, "Execution blocked: High-risk workflows require explicit manual user override."
 
-        if workflow.approval_status == "approved":
-            return True, "Execution authorized: Workflow is approved."
+        return True, "Execution authorized: Workflow is approved and satisfies safety policy."
 
-        # Auto-Execution Rule: Confidence >= 0.95 and Risk == Low
-        if (
-            workflow.confidence_score >= settings.threshold_auto_execute and
-            workflow.risk_level == "low" and
-            workflow.approval_status != "rejected"
-        ):
-            AuditLogger.log_event("AUTO_EXECUTION_AUTHORIZED", "System", {"workflow_id": workflow.id, "confidence": workflow.confidence_score}, severity="info")
-            return True, "Execution authorized: High confidence low-risk auto-execution."
-
-        return False, f"Execution blocked: Workflow approval status is '{workflow.approval_status}' with confidence {workflow.confidence_score:.2f}."

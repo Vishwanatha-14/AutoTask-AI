@@ -2,5 +2,7 @@
   "name": "AutoTask AI",
   "description": "An autonomous productivity agent that learns user activities to automate repetitive tasks like data entry, scheduling, and report generation.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

@@ -12,19 +12,19 @@ logger = logging.getLogger("agent.observer.manager")
 SIMULATED_SCENARIOS = [
     # Scenario 1: Invoice Processing in Excel & Web Portal
     [
-        RawUIEvent("CLICK", "DOUBLE_CLICK", "EXCEL.EXE", "Invoice_Batch_Aug2026.xlsx - Excel", "File_Invoice_104.pdf", "file_item", position=[120, 240]),
-        RawUIEvent("INPUT", "INPUT", "EXCEL.EXE", "Invoice_Batch_Aug2026.xlsx - Excel", "Invoice Amount Cell B4", "grid_cell", value="$1,450.00", position=[280, 150]),
-        RawUIEvent("CLICK", "CLICK", "EXCEL.EXE", "Invoice_Batch_Aug2026.xlsx - Excel", "Save Sheet", "toolbar_button", position=[45, 80]),
-        RawUIEvent("CLICK", "CLICK", "chrome.exe", "Accounts Payable - Internal Portal - Google Chrome", "Upload Invoice Data", "button", position=[520, 310]),
-        RawUIEvent("INPUT", "INPUT", "chrome.exe", "Accounts Payable - Internal Portal - Google Chrome", "Vendor Name Input", "text_input", value="Acme Logistics Corp", position=[540, 360]),
-        RawUIEvent("CLICK", "CLICK", "chrome.exe", "Accounts Payable - Internal Portal - Google Chrome", "Submit Voucher", "button", position=[600, 480]),
+        RawUIEvent("CLICK", "DOUBLE_CLICK", "EXCEL.EXE", "Invoice_Batch_Aug2026.xlsx - Excel", "File_Invoice_104.pdf", "file_item", position=[120, 240], is_simulated=True),
+        RawUIEvent("INPUT", "INPUT", "EXCEL.EXE", "Invoice_Batch_Aug2026.xlsx - Excel", "Invoice Amount Cell B4", "grid_cell", value="$1,450.00", position=[280, 150], is_simulated=True),
+        RawUIEvent("CLICK", "CLICK", "EXCEL.EXE", "Invoice_Batch_Aug2026.xlsx - Excel", "Save Sheet", "toolbar_button", position=[45, 80], is_simulated=True),
+        RawUIEvent("CLICK", "CLICK", "chrome.exe", "Accounts Payable - Internal Portal - Google Chrome", "Upload Invoice Data", "button", position=[520, 310], is_simulated=True),
+        RawUIEvent("INPUT", "INPUT", "chrome.exe", "Accounts Payable - Internal Portal - Google Chrome", "Vendor Name Input", "text_input", value="Acme Logistics Corp", position=[540, 360], is_simulated=True),
+        RawUIEvent("CLICK", "CLICK", "chrome.exe", "Accounts Payable - Internal Portal - Google Chrome", "Submit Voucher", "button", position=[600, 480], is_simulated=True),
     ],
     # Scenario 2: Email Reporting
     [
-        RawUIEvent("CLICK", "CLICK", "OUTLOOK.EXE", "Inbox - Outlook", "New Email", "ribbon_button", position=[60, 110]),
-        RawUIEvent("INPUT", "INPUT", "OUTLOOK.EXE", "Untitled - Message (HTML)", "To...", "address_field", value="finance-team@company.com", position=[210, 180]),
-        RawUIEvent("INPUT", "INPUT", "OUTLOOK.EXE", "Untitled - Message (HTML)", "Subject", "text_input", value="Weekly Financial Summary - Aug 13", position=[210, 220]),
-        RawUIEvent("CLICK", "CLICK", "OUTLOOK.EXE", "Untitled - Message (HTML)", "Send", "button", position=[70, 140]),
+        RawUIEvent("CLICK", "CLICK", "OUTLOOK.EXE", "Inbox - Outlook", "New Email", "ribbon_button", position=[60, 110], is_simulated=True),
+        RawUIEvent("INPUT", "INPUT", "OUTLOOK.EXE", "Untitled - Message (HTML)", "To...", "address_field", value="finance-team@company.com", position=[210, 180], is_simulated=True),
+        RawUIEvent("INPUT", "INPUT", "OUTLOOK.EXE", "Untitled - Message (HTML)", "Subject", "text_input", value="Weekly Financial Summary - Aug 13", position=[210, 220], is_simulated=True),
+        RawUIEvent("CLICK", "CLICK", "OUTLOOK.EXE", "Untitled - Message (HTML)", "Send", "button", position=[70, 140], is_simulated=True),
     ]
 ]
 

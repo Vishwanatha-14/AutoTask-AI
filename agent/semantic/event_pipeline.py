@@ -38,7 +38,8 @@ class EventPipeline:
         EventPipeline._store_event(raw_event, event, sanitized)
 
         # 5. Live WebSocket Broadcast
-        await ws_manager.broadcast("NEW_SEMANTIC_EVENT", event.dict())
+        event_dict = event.model_dump() if hasattr(event, "model_dump") else event.dict()
+        await ws_manager.broadcast("NEW_SEMANTIC_EVENT", event_dict)
 
         return event
 
