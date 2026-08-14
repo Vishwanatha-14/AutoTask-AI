@@ -53,7 +53,7 @@ async def reject_workflow(workflow_id: str):
     return {"status": "ok", "message": f"Workflow '{wf.name}' rejected.", "workflow_id": workflow_id}
 
 @router.post("/workflows/{workflow_id}/execute")
-async def execute_workflow(workflow_id: str):
+async def execute_workflow(workflow_id: str, payload: Optional[Dict[str, Any]] = None):
     if control_state.emergency_stop:
         raise HTTPException(status_code=400, detail="Cannot execute workflow while Emergency Stop is engaged.")
     
@@ -64,11 +64,16 @@ async def execute_workflow(workflow_id: str):
     if wf.approval_status != "approved":
         raise HTTPException(status_code=400, detail=f"Execution blocked: Workflow '{wf.name}' is not approved (current status: '{wf.approval_status}'). Please approve the workflow first.")
 
+    variables = None
+    if payload:
+        variables = payload.get("variables") if "variables" in payload else payload
+
     # Run workflow execution with strict guardrail verification
     execution = await WorkflowRunner.run_workflow(
         workflow_id=workflow_id,
         trigger_reason="Manual API trigger from UI",
-        risk_approved=False
+        risk_approved=False,
+        variables=variables
     )
     
     if execution.status == "failed":
@@ -83,6 +88,7 @@ async def execute_workflow(workflow_id: str):
         "execution_status": execution.status,
         "results": [r.dict() for r in execution.results]
     }
+
 
 @router.get("/executions", response_model=List[WorkflowExecution])
 async def list_executions(limit: int = 20):
