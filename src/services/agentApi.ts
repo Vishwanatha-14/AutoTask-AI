@@ -178,10 +178,15 @@ export const agentApi = {
   }
 };
 
+export interface WebSocketEventMessage {
+  type: string;
+  data: any;
+}
+
 /**
  * WebSocket helper for real-time telemetry streaming
  */
-export function connectAgentWebSocket(onMessage: (event: { event: string; data: any }) => void): () => void {
+export function connectAgentWebSocket(onMessage: (event: WebSocketEventMessage) => void): () => void {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${window.location.host}/ws/agent`;
 
@@ -190,7 +195,13 @@ export function connectAgentWebSocket(onMessage: (event: { event: string; data: 
   socket.onmessage = (event) => {
     try {
       const parsed = JSON.parse(event.data);
-      onMessage(parsed);
+      if (parsed && typeof parsed === 'object') {
+        const normalized: WebSocketEventMessage = {
+          type: parsed.type || parsed.event || '',
+          data: parsed.data !== undefined ? parsed.data : parsed
+        };
+        onMessage(normalized);
+      }
     } catch (err) {
       console.error('WebSocket parse error:', err);
     }

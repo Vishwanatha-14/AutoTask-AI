@@ -17,7 +17,7 @@ export function RealTimeEventStream() {
     // 2. Connect WebSocket
     const cleanup = connectAgentWebSocket((msg) => {
       setWsLive(true);
-      if (msg.event === 'NEW_SEMANTIC_EVENT' && msg.data) {
+      if (msg.type === 'NEW_SEMANTIC_EVENT' && msg.data) {
         setEvents(prev => [msg.data, ...prev.slice(0, 99)]);
       }
     });

@@ -1,9 +1,12 @@
+import logging
 from fastapi import APIRouter, HTTPException
 from agent.memory.models import AgentStatus
 from agent.config import settings
 from agent.api.websocket import ws_manager
 from agent.control_state import control_state
 from agent.observer.observer_manager import observer_manager
+
+logger = logging.getLogger("agent.api.routes.agent")
 
 router = APIRouter(prefix="/api/agent", tags=["Agent Control"])
 

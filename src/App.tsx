@@ -47,7 +47,7 @@ export default function App() {
     // Connect WebSocket for live agent status updates
     const cleanupWs = connectAgentWebSocket((msg) => {
       setWsConnected(true);
-      if (['AGENT_STATUS_CHANGED', 'EMERGENCY_STOP_TRIGGERED', 'WORKFLOW_DETECTED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.event)) {
+      if (['AGENT_STATUS_CHANGED', 'EMERGENCY_STOP_TRIGGERED', 'WORKFLOW_DETECTED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.type)) {
         fetchAgentStatus();
       }
     });
