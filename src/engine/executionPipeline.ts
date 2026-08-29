@@ -1,0 +1,278 @@
+/**
+ * AutoTask AI - Execution Pipeline (Single Step Lifecycle Coordinator)
+ */
+
+import {
+  StepDefinition,
+  StepExecutionResult,
+  StepAttemptTelemetry,
+  WorkflowExecutionContext,
+  ExecutionErrorCategory,
+  ExecutionControlState,
+} from './types';
+import { ContextResolver, ContextResolutionError } from './contextResolver';
+import { StepExecutor } from './stepExecutor';
+import { StepVerifier } from './stepVerifier';
+import { RetryPolicy } from './retryPolicy';
+import { Sanitizer } from './sanitizer';
+import { ActionRegistry } from './actionRegistry';
+
+export class ExecutionPipeline {
+  private stepExecutor: StepExecutor;
+
+  constructor(stepExecutor: StepExecutor) {
+    this.stepExecutor = stepExecutor;
+  }
+
+  /**
+   * Executes the complete lifecycle of a single workflow step
+   */
+  public async executeStep(
+    step: StepDefinition,
+    context: WorkflowExecutionContext,
+    controlState?: ExecutionControlState
+  ): Promise<StepExecutionResult> {
+    const stepStartTime = Date.now();
+    const telemetry: StepAttemptTelemetry[] = [];
+    let resolvedParameters: Record<string, any> = {};
+    let finalOutput: any = null;
+    let finalError: { category: ExecutionErrorCategory; message: string; attempt: number } | null = null;
+    let verificationResult: { status: 'passed' | 'failed' | 'skipped'; details?: string } = {
+      status: 'skipped',
+      details: '',
+    };
+
+    // 1. Circuit breaker: Check emergency stop / pause before starting step
+    if (controlState?.isEmergencyStop()) {
+      return {
+        step_id: step.id,
+        step_order: step.step_order,
+        action: step.action_name,
+        target: step.target_element,
+        status: 'failed',
+        duration_ms: 0,
+        attempts: 0,
+        output: null,
+        resolved_parameters: {},
+        error: {
+          category: ExecutionErrorCategory.EMERGENCY_STOP,
+          message: 'Execution aborted: Emergency stop is active.',
+          attempt: 0,
+        },
+        verification: { status: 'skipped' },
+        telemetry: [],
+      };
+    }
+
+    if (controlState?.isPaused()) {
+      return {
+        step_id: step.id,
+        step_order: step.step_order,
+        action: step.action_name,
+        target: step.target_element,
+        status: 'failed',
+        duration_ms: 0,
+        attempts: 0,
+        output: null,
+        resolved_parameters: {},
+        error: {
+          category: ExecutionErrorCategory.EXECUTION_PAUSED,
+          message: 'Execution halted: Agent learning and execution is paused.',
+          attempt: 0,
+        },
+        verification: { status: 'skipped' },
+        telemetry: [],
+      };
+    }
+
+    // 2. Dynamic parameter resolution
+    try {
+      resolvedParameters = ContextResolver.resolveParameters(
+        step.parameters || {},
+        context,
+        step.id
+      );
+    } catch (err: any) {
+      const errorMsg = err instanceof ContextResolutionError ? err.message : `Parameter resolution failed: ${err.message}`;
+      const totalDuration = Date.now() - stepStartTime;
+      return {
+        step_id: step.id,
+        step_order: step.step_order,
+        action: step.action_name,
+        target: step.target_element,
+        status: 'failed',
+        duration_ms: totalDuration,
+        attempts: 0,
+        output: null,
+        resolved_parameters: {},
+        error: {
+          category: ExecutionErrorCategory.VARIABLE_RESOLUTION_FAILED,
+          message: errorMsg,
+          attempt: 0,
+        },
+        verification: { status: 'skipped' },
+        telemetry: [],
+      };
+    }
+
+    // 3. Retry loop setup
+    const timeoutSec = step.timeout_sec || step.timeout_seconds || ActionRegistry.getDefaultTimeout(step.action_name);
+    const retryConfig = step.retry_policy;
+    const maxAttempts = retryConfig?.max_attempts ?? RetryPolicy.DEFAULT_MAX_ATTEMPTS;
+
+    let currentAttempt = 1;
+    let isSuccess = false;
+
+    while (currentAttempt <= maxAttempts) {
+      // Re-verify circuit breaker before each attempt
+      if (controlState?.isEmergencyStop()) {
+        finalError = {
+          category: ExecutionErrorCategory.EMERGENCY_STOP,
+          message: 'Execution aborted: Emergency stop triggered.',
+          attempt: currentAttempt,
+        };
+        break;
+      }
+
+      if (controlState?.isPaused()) {
+        finalError = {
+          category: ExecutionErrorCategory.EXECUTION_PAUSED,
+          message: 'Execution halted: Agent paused.',
+          attempt: currentAttempt,
+        };
+        break;
+      }
+
+      const attemptStart = Date.now();
+      const attemptResult = await this.stepExecutor.executeAttempt(
+        step.action_name,
+        step.target_element,
+        resolvedParameters,
+        timeoutSec
+      );
+
+      const attemptEnd = Date.now();
+
+      // Record attempt telemetry
+      const attemptTelemetryItem: StepAttemptTelemetry = {
+        attempt_number: currentAttempt,
+        start_time: new Date(attemptStart).toISOString(),
+        end_time: new Date(attemptEnd).toISOString(),
+        duration_ms: attemptResult.durationMs,
+        status: attemptResult.success ? 'success' : 'failed',
+        error_category: attemptResult.errorCategory,
+        error_message: attemptResult.errorMessage,
+        sanitized_parameters: Sanitizer.sanitize(resolvedParameters),
+        sanitized_output: Sanitizer.sanitize(attemptResult.output),
+      };
+      telemetry.push(attemptTelemetryItem);
+
+      if (attemptResult.success) {
+        // Step execution succeeded, run verification
+        finalOutput = attemptResult.output;
+        const verif = StepVerifier.verify(
+          step.verification_type,
+          step.expected_result,
+          finalOutput
+        );
+        verificationResult = verif;
+
+        if (verif.status === 'failed') {
+          // Verification failed on this attempt
+          const verifErrorCat = ExecutionErrorCategory.VERIFICATION_FAILED;
+          const retryDecision = RetryPolicy.shouldRetry(
+            currentAttempt,
+            step.action_name,
+            verifErrorCat,
+            retryConfig
+          );
+
+          if (retryDecision.canRetry) {
+            const delayMs = RetryPolicy.calculateDelayMs(currentAttempt, retryConfig);
+            try {
+              await RetryPolicy.waitWithCancellation(delayMs, controlState);
+            } catch (waitErr: any) {
+              finalError = {
+                category: waitErr.message === 'EMERGENCY_STOP_TRIGGERED'
+                  ? ExecutionErrorCategory.EMERGENCY_STOP
+                  : ExecutionErrorCategory.EXECUTION_PAUSED,
+                message: waitErr.message,
+                attempt: currentAttempt,
+              };
+              break;
+            }
+            currentAttempt++;
+            continue;
+          } else {
+            finalError = {
+              category: currentAttempt >= maxAttempts && maxAttempts > 1
+                ? ExecutionErrorCategory.RETRY_EXHAUSTED
+                : ExecutionErrorCategory.VERIFICATION_FAILED,
+              message: verif.details || 'Verification assertion failed.',
+              attempt: currentAttempt,
+            };
+            break;
+          }
+        }
+
+        // Both execution and verification passed
+        isSuccess = true;
+        break;
+      } else {
+        // Execution attempt failed
+        const errCat = attemptResult.errorCategory || ExecutionErrorCategory.ACTION_FAILED;
+        const retryDecision = RetryPolicy.shouldRetry(
+          currentAttempt,
+          step.action_name,
+          errCat,
+          retryConfig
+        );
+
+        if (retryDecision.canRetry) {
+          const delayMs = RetryPolicy.calculateDelayMs(currentAttempt, retryConfig);
+          try {
+            await RetryPolicy.waitWithCancellation(delayMs, controlState);
+          } catch (waitErr: any) {
+            finalError = {
+              category: waitErr.message === 'EMERGENCY_STOP_TRIGGERED'
+                ? ExecutionErrorCategory.EMERGENCY_STOP
+                : ExecutionErrorCategory.EXECUTION_PAUSED,
+              message: waitErr.message,
+              attempt: currentAttempt,
+            };
+            break;
+          }
+          currentAttempt++;
+        } else {
+          finalError = {
+            category: currentAttempt >= maxAttempts && maxAttempts > 1
+              ? ExecutionErrorCategory.RETRY_EXHAUSTED
+              : (retryConfig?.retryable === false || !ActionRegistry.isActionRetryable(step.action_name))
+                ? ExecutionErrorCategory.NON_RETRYABLE_FAILURE
+                : errCat,
+            message: attemptResult.errorMessage || `Step execution failed on attempt ${currentAttempt}.`,
+            attempt: currentAttempt,
+          };
+          break;
+        }
+      }
+    }
+
+    const totalDuration = Date.now() - stepStartTime;
+
+    return {
+      step_id: step.id,
+      step_order: step.step_order,
+      action: step.action_name,
+      target: step.target_element,
+      status: isSuccess ? 'success' : 'failed',
+      duration_ms: totalDuration,
+      attempts: telemetry.length,
+      output: finalOutput,
+      resolved_parameters: resolvedParameters,
+      error: isSuccess ? null : finalError,
+      verification: verificationResult,
+      telemetry,
+    };
+  }
+}

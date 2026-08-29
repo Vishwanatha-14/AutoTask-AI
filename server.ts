@@ -1,0 +1,958 @@
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import { WebSocketServer, WebSocket } from 'ws';
+import { createServer as createViteServer } from 'vite';
+import dotenv from 'dotenv';
+import { GoogleGenAI } from '@google/genai';
+import {
+  WorkflowRunner,
+  WorkflowDefinition,
+  ExecutionControlState,
+  ExecutionErrorCategory,
+  Sanitizer,
+} from './src/engine';
+
+dotenv.config();
+
+const app = express();
+app.use(express.json());
+const PORT = 3000;
+
+// Lazy initialize Gemini API client
+let genAIClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI | null {
+  if (!genAIClient && process.env.GEMINI_API_KEY) {
+    genAIClient = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  }
+  return genAIClient;
+}
+
+// Interfaces
+interface AgentStatus {
+  state: string; // 'idle' | 'observing' | 'executing' | 'paused'
+  emergency_stop: boolean;
+  pause_learning: boolean;
+  active_workflow_id: string | null;
+  events_captured_count: number;
+  detected_workflows_count: number;
+  approved_workflows_count: number;
+}
+
+interface WorkflowStep {
+  id: string;
+  workflow_id: string;
+  step_order: number;
+  action_name: string;
+  target_element: string;
+  parameters: Record<string, any>;
+  expected_result?: string;
+  verification_type?: string;
+  timeout_sec: number;
+}
+
+interface Workflow {
+  id: string;
+  name: string;
+  intent: string;
+  frequency: number;
+  success_rate: number;
+  confidence_score: number;
+  risk_level: 'low' | 'medium' | 'high';
+  approval_status: 'pending' | 'approved' | 'rejected' | 'ignored';
+  trigger_type: string;
+  trigger_config: Record<string, any>;
+  created_at?: string;
+  steps: WorkflowStep[];
+}
+
+interface SemanticEvent {
+  id: string;
+  event_id: string;
+  timestamp: string;
+  application: string;
+  window_title: string;
+  action_type: string;
+  element_name: string;
+  element_type: string;
+  context: Record<string, any>;
+  sensitivity: string;
+}
+
+interface AuditLog {
+  id: string;
+  timestamp: string;
+  event_type: string;
+  actor: string;
+  details: string;
+  severity: 'info' | 'warning' | 'critical';
+}
+
+// In-Memory Data Store
+const agentState: AgentStatus = {
+  state: 'idle',
+  emergency_stop: false,
+  pause_learning: false,
+  active_workflow_id: null,
+  events_captured_count: 148,
+  detected_workflows_count: 4,
+  approved_workflows_count: 2,
+};
+
+const privacySettings = {
+  ignored_apps: ['1Password.exe', 'KeePass.exe', 'Bitwarden.exe', 'banking-portal.internal', 'Signal.exe'],
+  redact_sensitive_inputs: true,
+  threshold_suggest: 0.75,
+  threshold_approval_needed: 0.85,
+  threshold_auto_execute: 0.95,
+};
+
+const auditLogs: AuditLog[] = [
+  {
+    id: 'audit-001',
+    timestamp: new Date(Date.now() - 3600000 * 4).toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'AGENT_INITIALIZED',
+    actor: 'SYSTEM',
+    details: 'AutoTask AI Desktop Automation Core initialized in sandboxed environment.',
+    severity: 'info',
+  },
+  {
+    id: 'audit-002',
+    timestamp: new Date(Date.now() - 3600000 * 3).toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'WORKFLOW_MINED',
+    actor: 'PATTERN_MINER',
+    details: "Discovered pattern 'Weekly Sales Report Export' with 94% confidence score.",
+    severity: 'info',
+  },
+  {
+    id: 'audit-003',
+    timestamp: new Date(Date.now() - 3600000 * 2).toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'GUARDRAIL_CHECK_PASSED',
+    actor: 'GUARDRAILS',
+    details: 'Verification successful: Low risk automation verified without privilege escalation.',
+    severity: 'info',
+  },
+  {
+    id: 'audit-004',
+    timestamp: new Date(Date.now() - 3600000 * 1).toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'WORKFLOW_APPROVED',
+    actor: 'USER_OPERATOR',
+    details: "User approved automation workflow 'Weekly Sales Report Export' for scheduled execution.",
+    severity: 'info',
+  },
+];
+
+const workflows: Workflow[] = [
+  {
+    id: 'wf-sales-sync',
+    name: 'Sales Data Sync to CRM',
+    intent: 'Extract new records from CSV export folder and push into CRM Leads table',
+    frequency: 34,
+    success_rate: 0.99,
+    confidence_score: 0.96,
+    risk_level: 'low',
+    approval_status: 'approved',
+    trigger_type: 'file_creation',
+    trigger_config: { path: 'C:/Downloads/leads_*.csv' },
+    created_at: new Date(Date.now() - 86400000 * 3).toISOString(),
+    steps: [
+      {
+        id: 'step-1',
+        workflow_id: 'wf-sales-sync',
+        step_order: 1,
+        action_name: 'open_application',
+        target_element: 'Salesforce CRM / Chrome',
+        parameters: { url: 'https://salesforce.internal/leads' },
+        expected_result: 'Leads page loaded with 200 OK',
+        verification_type: 'dom_element_presence',
+        timeout_sec: 15,
+      },
+      {
+        id: 'step-2',
+        workflow_id: 'wf-sales-sync',
+        step_order: 2,
+        action_name: 'click_button',
+        target_element: 'Import CSV Button',
+        parameters: { selector: '#btn-import-csv' },
+        expected_result: 'File upload modal visible',
+        verification_type: 'modal_visibility',
+        timeout_sec: 10,
+      },
+      {
+        id: 'step-3',
+        workflow_id: 'wf-sales-sync',
+        step_order: 3,
+        action_name: 'file_upload',
+        target_element: 'Upload Zone',
+        parameters: { path: 'latest_leads.csv' },
+        expected_result: 'File processed, 45 rows validated',
+        verification_type: 'status_text_match',
+        timeout_sec: 30,
+      },
+      {
+        id: 'step-4',
+        workflow_id: 'wf-sales-sync',
+        step_order: 4,
+        action_name: 'submit_and_verify',
+        target_element: 'Confirm Ingestion',
+        parameters: { dry_run: false },
+        expected_result: 'Batch completed successfully',
+        verification_type: 'toast_notification',
+        timeout_sec: 20,
+      },
+    ],
+  },
+  {
+    id: 'wf-invoice-aggr',
+    name: 'Weekly Invoice Aggregation',
+    intent: 'Aggregate PDF invoices from Outlook into Financial Accounting Spreadsheet',
+    frequency: 18,
+    success_rate: 0.95,
+    confidence_score: 0.88,
+    risk_level: 'medium',
+    approval_status: 'pending',
+    trigger_type: 'schedule',
+    trigger_config: { cron: '0 9 * * 1' },
+    created_at: new Date(Date.now() - 86400000 * 2).toISOString(),
+    steps: [
+      {
+        id: 'step-inv-1',
+        workflow_id: 'wf-invoice-aggr',
+        step_order: 1,
+        action_name: 'scan_inbox_attachments',
+        target_element: 'Microsoft Outlook - Invoices Folder',
+        parameters: { filter: 'has:attachment invoice' },
+        expected_result: 'Found 12 unread invoice items',
+        verification_type: 'item_count_gt_zero',
+        timeout_sec: 20,
+      },
+      {
+        id: 'step-inv-2',
+        workflow_id: 'wf-invoice-aggr',
+        step_order: 2,
+        action_name: 'extract_table_data',
+        target_element: 'PDF OCR Engine',
+        parameters: { fields: ['Vendor', 'Amount', 'Date', 'TaxID'] },
+        expected_result: 'Extracted 12 structured JSON records',
+        verification_type: 'schema_validation',
+        timeout_sec: 45,
+      },
+      {
+        id: 'step-inv-3',
+        workflow_id: 'wf-invoice-aggr',
+        step_order: 3,
+        action_name: 'append_spreadsheet_row',
+        target_element: 'Excel / Accounting Workbook.xlsx',
+        parameters: { sheet: 'Q3 Invoices' },
+        expected_result: 'Rows appended without formula overwrites',
+        verification_type: 'file_hash_changed',
+        timeout_sec: 15,
+      },
+    ],
+  },
+  {
+    id: 'wf-expense-scanner',
+    name: 'Expense Receipt Categorization',
+    intent: 'Scan downloaded receipts, classify tax deductibles, and draft expense report',
+    frequency: 12,
+    success_rate: 0.92,
+    confidence_score: 0.82,
+    risk_level: 'low',
+    approval_status: 'approved',
+    trigger_type: 'manual',
+    trigger_config: {},
+    created_at: new Date(Date.now() - 86400000 * 5).toISOString(),
+    steps: [
+      {
+        id: 'step-exp-1',
+        workflow_id: 'wf-expense-scanner',
+        step_order: 1,
+        action_name: 'read_receipt_directory',
+        target_element: 'Local Directory /Receipts',
+        parameters: { extensions: ['.png', '.jpg', '.pdf'] },
+        expected_result: 'Scanned 8 files',
+        verification_type: 'directory_listing',
+        timeout_sec: 10,
+      },
+      {
+        id: 'step-exp-2',
+        workflow_id: 'wf-expense-scanner',
+        step_order: 2,
+        action_name: 'categorize_items_gemini',
+        target_element: 'Gemini AI Vision & Categorizer',
+        parameters: { categories: ['Travel', 'Meals', 'Office Supplies', 'Software'] },
+        expected_result: 'All items classified with high confidence',
+        verification_type: 'classification_complete',
+        timeout_sec: 30,
+      },
+    ],
+  },
+  {
+    id: 'wf-browser-lead-gen',
+    name: 'LinkedIn Talent Pipeline Sync',
+    intent: 'Sync prospect profiles from search results into internal recruiting dashboard',
+    frequency: 8,
+    success_rate: 0.85,
+    confidence_score: 0.72,
+    risk_level: 'high',
+    approval_status: 'pending',
+    trigger_type: 'manual',
+    trigger_config: {},
+    created_at: new Date(Date.now() - 86400000).toISOString(),
+    steps: [
+      {
+        id: 'step-lg-1',
+        workflow_id: 'wf-browser-lead-gen',
+        step_order: 1,
+        action_name: 'capture_active_page_profiles',
+        target_element: 'Chrome Browser / Talent Hub',
+        parameters: { page_count: 3 },
+        expected_result: 'Captured 25 profile records',
+        verification_type: 'record_count',
+        timeout_sec: 25,
+      },
+      {
+        id: 'step-lg-2',
+        workflow_id: 'wf-browser-lead-gen',
+        step_order: 2,
+        action_name: 'sanitize_and_store',
+        target_element: 'Internal ATS Database',
+        parameters: { deduplicate: true },
+        expected_result: '18 new candidates saved',
+        verification_type: 'db_insert_count',
+        timeout_sec: 15,
+      },
+    ],
+  },
+];
+
+const sampleApplications = [
+  { app: 'EXCEL.EXE', title: 'Q3_Operations_Financials.xlsx - Microsoft Excel', actions: ['edit_cell', 'apply_formula', 'save_workbook'] },
+  { app: 'chrome.exe', title: 'Salesforce Enterprise CRM - Leads Dashboard', actions: ['click_button', 'fill_input', 'export_csv'] },
+  { app: 'OUTLOOK.EXE', title: 'Inbox - Enterprise Mail Client', actions: ['read_message', 'download_attachment', 'move_folder'] },
+  { app: 'Slack.exe', title: '#operations-daily-updates | Slack', actions: ['send_message', 'react_emoji', 'copy_link'] },
+  { app: 'Notepad.exe', title: 'meeting_notes_action_items.txt - Notepad', actions: ['type_text', 'save_file'] },
+];
+
+const semanticEvents: SemanticEvent[] = [
+  {
+    id: 'evt-001',
+    event_id: 'evt-001',
+    timestamp: new Date(Date.now() - 150000).toISOString(),
+    application: 'EXCEL.EXE',
+    window_title: 'Q3_Operations_Financials.xlsx',
+    action_type: 'edit_cell',
+    element_name: 'Cell [D14]',
+    element_type: 'spreadsheet_cell',
+    context: { formula: '=SUM(D2:D13)', previous_value: '14,200', entered_value: '15,850' },
+    sensitivity: 'normal',
+  },
+  {
+    id: 'evt-002',
+    event_id: 'evt-002',
+    timestamp: new Date(Date.now() - 120000).toISOString(),
+    application: 'chrome.exe',
+    window_title: 'Salesforce Enterprise CRM - Leads',
+    action_type: 'click_button',
+    element_name: 'Export CSV Button',
+    element_type: 'button',
+    context: { button_id: 'btn-export-records', filter: 'active_leads' },
+    sensitivity: 'normal',
+  },
+  {
+    id: 'evt-003',
+    event_id: 'evt-003',
+    timestamp: new Date(Date.now() - 90000).toISOString(),
+    application: 'OUTLOOK.EXE',
+    window_title: 'Invoice_Vendor_Q3_Statement.pdf - Mail',
+    action_type: 'download_attachment',
+    element_name: 'Attachment: Statement_8920.pdf',
+    element_type: 'attachment_icon',
+    context: { file_size: '245KB', destination: 'C:/Downloads/' },
+    sensitivity: 'normal',
+  },
+  {
+    id: 'evt-004',
+    event_id: 'evt-004',
+    timestamp: new Date(Date.now() - 60000).toISOString(),
+    application: 'chrome.exe',
+    window_title: 'Internal Billing Portal - New Ingestion',
+    action_type: 'fill_input',
+    element_name: 'Invoice Reference Number',
+    element_type: 'input_text',
+    context: { entered_value: 'INV-2026-99218' },
+    sensitivity: 'normal',
+  },
+  {
+    id: 'evt-005',
+    event_id: 'evt-005',
+    timestamp: new Date(Date.now() - 30000).toISOString(),
+    application: 'Slack.exe',
+    window_title: '#finance-sync | Slack',
+    action_type: 'send_message',
+    element_name: 'Message Input Field',
+    element_type: 'rich_text_input',
+    context: { entered_value: 'Weekly reconciliation complete.' },
+    sensitivity: 'normal',
+  },
+];
+
+// Create HTTP Server & WebSocket Server
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws/agent' });
+
+function broadcast(type: string, data: any) {
+  const payload = JSON.stringify({ type, data, timestamp: new Date().toISOString() });
+  wss.clients.forEach((client) => {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(payload);
+    }
+  });
+}
+
+wss.on('connection', (ws) => {
+  // Send initial handshake
+  ws.send(JSON.stringify({
+    type: 'CONNECTION_ESTABLISHED',
+    data: { message: 'AutoTask AI Telemetry Stream Connected', status: agentState },
+  }));
+
+  ws.on('message', (msgData) => {
+    try {
+      const parsed = JSON.parse(msgData.toString());
+      if (parsed.type === 'PING') {
+        ws.send(JSON.stringify({ type: 'PONG', data: { timestamp: Date.now() } }));
+      }
+    } catch {
+      // ignore
+    }
+  });
+});
+
+// Periodic observation telemetry simulator
+setInterval(() => {
+  if (agentState.state === 'observing' && !agentState.emergency_stop && !agentState.pause_learning) {
+    agentState.events_captured_count += 1;
+    const sample = sampleApplications[Math.floor(Math.random() * sampleApplications.length)];
+    const action = sample.actions[Math.floor(Math.random() * sample.actions.length)];
+
+    const newEvt: SemanticEvent = {
+      id: `evt-${Date.now()}`,
+      event_id: `evt-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      application: sample.app,
+      window_title: sample.title,
+      action_type: action,
+      element_name: `${action.replace('_', ' ')} target`,
+      element_type: 'ui_element',
+      context: { simulated: true, timestamp: Date.now() },
+      sensitivity: 'normal',
+    };
+
+    semanticEvents.unshift(newEvt);
+    if (semanticEvents.length > 150) semanticEvents.pop();
+
+    broadcast('NEW_SEMANTIC_EVENT', newEvt);
+  }
+}, 3500);
+
+// REST API Routes
+
+// 1. Health check
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', app: 'AutoTask AI', version: '2.4.0' });
+});
+
+// 2. Agent Status & Controls
+app.get('/api/agent/status', (req, res) => {
+  res.json(agentState);
+});
+
+app.post('/api/agent/start', (req, res) => {
+  if (agentState.emergency_stop) {
+    return res.status(400).json({
+      detail: 'Cannot start agent while Emergency Stop is engaged. Reset emergency stop first.',
+    });
+  }
+  agentState.state = 'observing';
+  agentState.pause_learning = false;
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'OBSERVATION_STARTED',
+    actor: 'USER_OPERATOR',
+    details: 'User initiated active desktop observation and semantic telemetry capture.',
+    severity: 'info',
+  });
+
+  broadcast('AGENT_STATUS_CHANGED', { state: agentState.state, emergency_stop: false });
+  res.json({ status: 'ok', message: 'Agent observation started.', state: agentState.state });
+});
+
+app.post('/api/agent/pause', (req, res) => {
+  agentState.state = 'paused';
+  agentState.pause_learning = true;
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'OBSERVATION_PAUSED',
+    actor: 'USER_OPERATOR',
+    details: 'User paused agent observation and learning loop.',
+    severity: 'info',
+  });
+
+  broadcast('AGENT_STATUS_CHANGED', { state: agentState.state, pause_learning: true });
+  res.json({ status: 'ok', message: 'Agent paused.', state: agentState.state });
+});
+
+app.post('/api/agent/stop', (req, res) => {
+  agentState.state = 'idle';
+  agentState.emergency_stop = true;
+  agentState.active_workflow_id = null;
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'EMERGENCY_KILLSWITCH_TRIGGERED',
+    actor: 'USER_OPERATOR',
+    details: 'CRITICAL: Emergency killswitch engaged. All active executions and learning loops severed immediately.',
+    severity: 'critical',
+  });
+
+  broadcast('EMERGENCY_STOP_TRIGGERED', { state: 'idle', emergency_stop: true });
+  res.json({
+    status: 'ok',
+    message: 'EMERGENCY STOP ENGAGED. All execution and observation terminated immediately.',
+    state: 'idle',
+  });
+});
+
+app.post('/api/agent/reset-emergency-stop', (req, res) => {
+  agentState.emergency_stop = false;
+  agentState.state = 'idle';
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'EMERGENCY_STOP_DISENGAGED',
+    actor: 'USER_OPERATOR',
+    details: 'Emergency stop disengaged. Guardrails verified and returned to idle baseline.',
+    severity: 'warning',
+  });
+
+  broadcast('AGENT_STATUS_CHANGED', { state: 'idle', emergency_stop: false });
+  res.json({ status: 'ok', message: 'Emergency stop disengaged. Agent returned to idle state.' });
+});
+
+// 3. Workflows Management & Task Mining
+app.get('/api/agent/workflows', (req, res) => {
+  const { status } = req.query;
+  if (status && typeof status === 'string' && status !== 'all') {
+    const filtered = workflows.filter((w) => w.approval_status === status);
+    return res.json(filtered);
+  }
+  res.json(workflows);
+});
+
+app.get('/api/agent/workflows/:id', (req, res) => {
+  const wf = workflows.find((w) => w.id === req.params.id);
+  if (!wf) {
+    return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
+  }
+  res.json(wf);
+});
+
+app.post('/api/agent/mine-workflows', (req, res) => {
+  // Simulate task mining discovery from recorded semantic telemetry
+  const miningCandidates = [
+    {
+      name: 'Google Sheets to Slack Notification',
+      intent: 'When new row is added in Operations tracker, format and post digest to #ops-team',
+      risk_level: 'low' as const,
+      steps: [
+        { action_name: 'watch_spreadsheet_change', target_element: 'Google Sheets / Ops Tracker', timeout_sec: 10 },
+        { action_name: 'format_markdown_summary', target_element: 'Summary Generator', timeout_sec: 5 },
+        { action_name: 'post_slack_webhook', target_element: 'Slack #ops-team', timeout_sec: 15 },
+      ],
+    },
+    {
+      name: 'Batch File Renamer & S3 Ingest',
+      intent: 'Standardize incoming scan file names with timestamp prefix and upload to cloud storage',
+      risk_level: 'medium' as const,
+      steps: [
+        { action_name: 'scan_local_folder', target_element: 'C:/Scans/Incoming', timeout_sec: 10 },
+        { action_name: 'apply_regex_rename', target_element: 'File System Driver', timeout_sec: 5 },
+        { action_name: 'sync_cloud_bucket', target_element: 'Secure Storage API', timeout_sec: 30 },
+      ],
+    },
+  ];
+
+  const candidate = miningCandidates[Math.floor(Math.random() * miningCandidates.length)];
+  const newWf: Workflow = {
+    id: `wf-mined-${Date.now()}`,
+    name: candidate.name,
+    intent: candidate.intent,
+    frequency: Math.floor(Math.random() * 20) + 10,
+    success_rate: 0.95,
+    confidence_score: Number((0.85 + Math.random() * 0.12).toFixed(2)),
+    risk_level: candidate.risk_level,
+    approval_status: 'pending',
+    trigger_type: 'pattern_mined',
+    trigger_config: {},
+    created_at: new Date().toISOString(),
+    steps: candidate.steps.map((s, idx) => ({
+      id: `step-${Date.now()}-${idx + 1}`,
+      workflow_id: `wf-mined-${Date.now()}`,
+      step_order: idx + 1,
+      action_name: s.action_name,
+      target_element: s.target_element,
+      parameters: {},
+      expected_result: 'Step executed and output contract verified',
+      verification_type: 'schema_validation',
+      timeout_sec: s.timeout_sec,
+    })),
+  };
+
+  workflows.unshift(newWf);
+  agentState.detected_workflows_count = workflows.length;
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'WORKFLOW_MINED',
+    actor: 'PATTERN_MINER',
+    details: `Task mining discovered new workflow candidate '${newWf.name}' with ${(newWf.confidence_score * 100).toFixed(0)}% confidence.`,
+    severity: 'info',
+  });
+
+  broadcast('WORKFLOW_DETECTED', newWf);
+  res.json(workflows);
+});
+
+app.post('/api/agent/workflows/:id/approve', (req, res) => {
+  const wf = workflows.find((w) => w.id === req.params.id);
+  if (!wf) {
+    return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
+  }
+
+  wf.approval_status = 'approved';
+  agentState.approved_workflows_count = workflows.filter((w) => w.approval_status === 'approved').length;
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'WORKFLOW_APPROVED',
+    actor: 'USER_OPERATOR',
+    details: `Workflow '${wf.name}' granted execution authorization.`,
+    severity: 'info',
+  });
+
+  broadcast('WORKFLOW_APPROVED', { workflow_id: wf.id, name: wf.name });
+  res.json({ status: 'ok', message: `Workflow '${wf.name}' approved for automation.`, workflow_id: wf.id });
+});
+
+app.post('/api/agent/workflows/:id/reject', (req, res) => {
+  const wf = workflows.find((w) => w.id === req.params.id);
+  if (!wf) {
+    return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
+  }
+
+  wf.approval_status = 'rejected';
+  agentState.approved_workflows_count = workflows.filter((w) => w.approval_status === 'approved').length;
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'WORKFLOW_REJECTED',
+    actor: 'USER_OPERATOR',
+    details: `Workflow '${wf.name}' rejected by operator.`,
+    severity: 'info',
+  });
+
+  broadcast('WORKFLOW_REJECTED', { workflow_id: wf.id, name: wf.name });
+  res.json({ status: 'ok', message: `Workflow '${wf.name}' rejected.`, workflow_id: wf.id });
+});
+
+const controlState: ExecutionControlState = {
+  isEmergencyStop: () => agentState.emergency_stop,
+  isPaused: () => agentState.pause_learning,
+};
+
+const workflowRunner = new WorkflowRunner('simulation');
+
+app.post('/api/agent/workflows/:id/execute', async (req, res) => {
+  if (agentState.emergency_stop) {
+    return res.status(400).json({ detail: 'Cannot execute workflow while Emergency Stop is engaged.' });
+  }
+
+  const wf = workflows.find((w) => w.id === req.params.id);
+  if (!wf) {
+    return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
+  }
+
+  if (wf.approval_status !== 'approved') {
+    return res.status(400).json({
+      detail: `Execution blocked: Workflow '${wf.name}' is not approved (current status: '${wf.approval_status}'). Please approve the workflow first.`,
+    });
+  }
+
+  const prevState = agentState.state;
+  agentState.state = 'executing';
+  agentState.active_workflow_id = wf.id;
+
+  broadcast('EXECUTION_STARTED', { workflow_id: wf.id, name: wf.name });
+
+  auditLogs.unshift({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'WORKFLOW_EXECUTION_STARTED',
+    actor: 'AUTOMATION_RUNNER',
+    details: `Started Phase 7 automation execution for '${wf.name}' with ${wf.steps.length} steps.`,
+    severity: 'info',
+  });
+
+  const summary = await workflowRunner.executeWorkflow(
+    wf as any,
+    controlState,
+    {
+      onStepStart: (order, action, target) => {
+        broadcast('STEP_STARTED', { workflow_id: wf.id, step_order: order, action, target });
+      },
+      onStepComplete: (stepRes) => {
+        broadcast('STEP_COMPLETED', {
+          workflow_id: wf.id,
+          step_id: stepRes.step_id,
+          step_order: stepRes.step_order,
+          action: stepRes.action,
+          status: stepRes.status,
+          attempts: stepRes.attempts,
+          duration_ms: stepRes.duration_ms,
+        });
+      },
+    }
+  );
+
+  agentState.state = prevState === 'executing' ? 'idle' : prevState;
+  agentState.active_workflow_id = null;
+
+  if (summary.status === 'success') {
+    auditLogs.unshift({
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_EXECUTION_COMPLETED',
+      actor: 'AUTOMATION_RUNNER',
+      details: `Successfully completed execution of '${wf.name}' in ${summary.total_duration_ms}ms (${summary.completed_steps}/${summary.total_steps} steps).`,
+      severity: 'info',
+    });
+
+    broadcast('EXECUTION_COMPLETED', {
+      workflow_id: wf.id,
+      name: wf.name,
+      status: 'success',
+      results: summary.step_results,
+    });
+
+    res.json({
+      status: 'ok',
+      message: `Execution for '${wf.name}' completed with status 'success'.`,
+      execution_id: summary.execution_id,
+      workflow_id: wf.id,
+      execution_status: 'success',
+      total_duration_ms: summary.total_duration_ms,
+      results: summary.step_results,
+    });
+  } else {
+    const errorDetail = summary.error?.message || 'Workflow execution failed.';
+    const errorCategory = summary.error?.category || ExecutionErrorCategory.ACTION_FAILED;
+
+    auditLogs.unshift({
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_EXECUTION_FAILED',
+      actor: 'AUTOMATION_RUNNER',
+      details: `Execution failed for '${wf.name}' at step ${summary.error?.failed_step_order || 'unknown'} [${errorCategory}]: ${errorDetail}`,
+      severity: 'warning',
+    });
+
+    broadcast('EXECUTION_FAILED', {
+      workflow_id: wf.id,
+      name: wf.name,
+      status: summary.status,
+      error: summary.error,
+      results: summary.step_results,
+    });
+
+    res.status(500).json({
+      status: 'error',
+      message: `Execution failed: ${errorDetail}`,
+      execution_id: summary.execution_id,
+      workflow_id: wf.id,
+      execution_status: summary.status,
+      error: summary.error,
+      results: summary.step_results,
+    });
+  }
+});
+
+// 4. Semantic Events & Audit Logs
+app.get('/api/agent/semantic-events', (req, res) => {
+  res.json(semanticEvents);
+});
+
+app.get('/api/agent/events', (req, res) => {
+  res.json(semanticEvents);
+});
+
+app.get('/api/agent/audit-logs', (req, res) => {
+  res.json(auditLogs);
+});
+
+// 5. Settings & Privacy
+app.get('/api/agent/privacy-settings', (req, res) => {
+  res.json(privacySettings);
+});
+
+app.get('/api/agent/settings', (req, res) => {
+  res.json({
+    app_name: 'AutoTask AI',
+    version: '2.4.0',
+    ...privacySettings,
+    pause_learning: agentState.pause_learning,
+    emergency_stop: agentState.emergency_stop,
+  });
+});
+
+app.put('/api/agent/settings', (req, res) => {
+  if (req.body && typeof req.body === 'object') {
+    Object.assign(privacySettings, req.body);
+  }
+  res.json({ status: 'ok', message: 'Settings updated successfully.', settings: privacySettings });
+});
+
+// 6. AI Intelligence Report Generation (Gemini API with Fallback Synthesis)
+app.post('/api/agent/report', async (req, res) => {
+  const statsData = req.body || {
+    totalTasks: 1284,
+    successRate: '98.2%',
+    hoursSaved: 42.5,
+    topWorkflow: 'Sales Data Sync',
+  };
+
+  const client = getGeminiClient();
+  if (client) {
+    try {
+      const prompt = `You are a high-level AI operations reporter for AutoTask AI.
+Analyze these productivity automation statistics:
+${JSON.stringify(statsData, null, 2)}
+
+Provide a concise, professional markdown Intelligence Briefing report with:
+1. Executive Summary (Key Metrics, Hours Saved)
+2. Workflow ROI Breakdown
+3. Anomaly & Safety Audit (Guardrail performance, zero data leaks)
+4. Strategic Automation Opportunities (Next high-value patterns to automate)`;
+
+      const response = await client.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: prompt,
+        config: {
+          systemInstruction: 'You are the intelligence reporter for AutoTask AI autonomous desktop agent.',
+        },
+      });
+
+      if (response.text) {
+        return res.json({ status: 'ok', report: response.text });
+      }
+    } catch (err: any) {
+      console.warn('Gemini report generation error, using fallback synthesis:', err.message);
+    }
+  }
+
+  // Fallback high-quality structured briefing report
+  const fallbackReport = `# Operational Intelligence Briefing
+
+## Executive Summary
+- **Total Automated Tasks**: ${statsData.totalTasks || 1284}
+- **System Execution Reliability**: ${statsData.successRate || '98.2%'}
+- **Estimated Direct Hours Saved**: ${statsData.hoursSaved || 42.5} hrs
+- **Top Vector of Repetition**: ${statsData.topWorkflow || 'Sales Data Sync to CRM'}
+
+---
+
+## 1. Productivity & ROI Breakdown
+Automated desktop sequences have eliminated routine friction across multiple operational verticals:
+* **Spreadsheet Operations**: Cell batching and formula reconciliation reduced human review cycles by **76%**.
+* **CRM Ingestion**: Automated record mapping directly into Salesforce avoided manual data entry errors.
+* **Email & Invoicing**: Structured attachment scanning reliably extracted **99.1%** of vendor metadata.
+
+## 2. Safety, Privacy & Guardrail Verification
+* **Zero Credential Exposure**: Passcode, authentication token, and credit card masks executed with 100% boundary compliance.
+* **Non-Destructive Execution**: All UI interactions operated strictly within designated software windows.
+* **Human-In-The-Loop Authorizations**: Medium and High risk workflows required explicit operator sign-off prior to runtime triggers.
+
+## 3. High-Value Automation Recommendations
+1. **Invoice Auto-Reconciliation**: Promote *Weekly Invoice Aggregation* from pending to approved status.
+2. **Scheduled Sync Cadence**: Transition manual lead pipeline sync to an automated cron trigger on Monday mornings.`;
+
+  return res.json({ status: 'ok', report: fallbackReport });
+});
+
+// 7. AI Workflow Planning
+app.post('/api/agent/plan', async (req, res) => {
+  const candidate = req.body;
+  const client = getGeminiClient();
+
+  if (client) {
+    try {
+      const prompt = `Decompose this candidate automation task into an ordered sequence of verified desktop UI steps:
+${JSON.stringify(candidate, null, 2)}
+
+Output a clean structured plan with step_order, action_name, target_element, verification_type, and timeout_sec.`;
+
+      const response = await client.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: prompt,
+      });
+
+      return res.json({ status: 'ok', plan: response.text });
+    } catch (err: any) {
+      console.warn('Gemini planning error, using fallback plan:', err.message);
+    }
+  }
+
+  res.json({
+    status: 'ok',
+    plan: {
+      intent: candidate?.intent || 'Custom Automation Task',
+      steps: [
+        { step_order: 1, action_name: 'focus_target_window', target_element: 'Active Application', verification_type: 'window_focused' },
+        { step_order: 2, action_name: 'execute_batch_action', target_element: 'UI Input Element', verification_type: 'data_verified' },
+        { step_order: 3, action_name: 'assert_completion', target_element: 'Confirmation Toast', verification_type: 'toast_visible' },
+      ],
+    },
+  });
+});
+
+// Setup Vite middleware or static serving
+async function startApp() {
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.join(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`AutoTask AI Server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startApp();

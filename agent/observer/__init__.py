@@ -1,3 +1,0 @@
-"""
-Windows Observation Engine Package
-"""
