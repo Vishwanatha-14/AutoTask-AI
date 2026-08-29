@@ -1,5 +1,5 @@
 /**
- * AutoTask AI - Phase 7 Execution Engine Types & Error Categories
+ * AutoTask AI - Phase 7-9 Execution Engine Types & Error Categories
  */
 
 export enum ExecutionErrorCategory {
@@ -12,6 +12,7 @@ export enum ExecutionErrorCategory {
   EMERGENCY_STOP = 'EMERGENCY_STOP',
   EXECUTION_PAUSED = 'EXECUTION_PAUSED',
   NON_RETRYABLE_FAILURE = 'NON_RETRYABLE_FAILURE',
+  SECURITY_POLICY_VIOLATION = 'SECURITY_POLICY_VIOLATION',
 }
 
 export interface StepRetryConfig {

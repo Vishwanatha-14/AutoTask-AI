@@ -1,5 +1,5 @@
 /**
- * AutoTask AI - Phase 7 Unified Execution Engine
+ * AutoTask AI - Unified Execution, Trigger & Security Engine Exports
  */
 
 export * from './types';
@@ -14,3 +14,4 @@ export * from './workflowRunner';
 export * from './drivers/simulationDriver';
 export * from './drivers/nativeDriver';
 export * from './triggers';
+export * from './security';

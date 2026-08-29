@@ -15,6 +15,11 @@ import {
   TriggerStore,
   TriggerDefinition,
   TriggerErrorCategory,
+  SecurityPolicyEngine,
+  PathValidator,
+  PrivacyFilter,
+  AIPromptBoundary,
+  ActionRegistry,
 } from './src/engine';
 
 dotenv.config();
@@ -696,6 +701,7 @@ const controlState: ExecutionControlState = {
   isPaused: () => agentState.pause_learning,
 };
 
+const securityPolicyEngine = new SecurityPolicyEngine();
 const workflowRunner = new WorkflowRunner('simulation');
 
 // Autonomous Trigger Engine (Phase 8)
@@ -794,6 +800,23 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   if (wf.approval_status !== 'approved') {
     return res.status(400).json({
       detail: `Execution blocked: Workflow '${wf.name}' is not approved (current status: '${wf.approval_status}'). Please approve the workflow first.`,
+    });
+  }
+
+  // Security Policy Check
+  const securityDecision = securityPolicyEngine.evaluateWorkflowDefinition(wf as any);
+  if (!securityDecision.allowed) {
+    auditLogs.unshift({
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'SECURITY_POLICY_BLOCKED',
+      actor: 'SECURITY_GUARD',
+      details: `Execution rejected: ${securityDecision.message} [${securityDecision.reason_code}]`,
+      severity: 'warning',
+    });
+    return res.status(403).json({
+      detail: `Execution rejected by security policy: ${securityDecision.message}`,
+      reason_code: securityDecision.reason_code,
     });
   }
 
@@ -1015,6 +1038,41 @@ app.get('/api/agent/audit-logs', (req, res) => {
 // 5. Settings & Privacy
 app.get('/api/agent/privacy-settings', (req, res) => {
   res.json(privacySettings);
+});
+
+// Phase 9: Security Policy & Sandboxing API
+app.get('/api/agent/security/status', (req, res) => {
+  res.json(securityPolicyEngine.getStatusReport(agentState.emergency_stop));
+});
+
+app.get('/api/agent/security/policy', (req, res) => {
+  res.json(securityPolicyEngine.getConfig());
+});
+
+app.put('/api/agent/security/policy', (req, res) => {
+  if (req.body && typeof req.body === 'object') {
+    securityPolicyEngine.updateConfig(req.body);
+  }
+  res.json({
+    status: 'ok',
+    message: 'Security policy updated successfully.',
+    policy: securityPolicyEngine.getConfig(),
+  });
+});
+
+app.post('/api/agent/security/validate-path', (req, res) => {
+  const { path: rawPath, operation } = req.body || {};
+  const decision = PathValidator.validatePath(
+    rawPath,
+    operation || 'read',
+    securityPolicyEngine.getConfig().filesystem
+  );
+  res.json(decision);
+});
+
+app.post('/api/agent/security/sanitize', (req, res) => {
+  const sanitized = PrivacyFilter.sanitize(req.body);
+  res.json({ sanitized, classification: PrivacyFilter.classify(req.body) });
 });
 
 app.get('/api/agent/settings', (req, res) => {

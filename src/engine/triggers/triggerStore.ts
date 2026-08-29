@@ -1,10 +1,5 @@
 /**
- * AutoTask AI - Trigger Store & Fast Event Index
- * 
- * Provides:
- * - In-memory trigger registry with fast indexing
- * - Condition tree validation
- * - Querying triggers by event type, application, file path, or scheduled time
+ * AutoTask AI - Trigger Store & Fast Event Index with Security Tree Depth Validation
  */
 
 import {
@@ -15,6 +10,7 @@ import {
   ScheduleConfig,
 } from './types';
 import { TriggerScheduler } from './scheduler';
+import { PathValidator } from '../security/pathValidator';
 
 export interface TriggerValidationResult {
   valid: boolean;
@@ -85,8 +81,8 @@ export class TriggerStore {
   }
 
   private static validateConditionNode(node: any, errors: string[], depth: number): void {
-    if (depth > 12) {
-      errors.push('Condition tree depth exceeded maximum allowed limit (12).');
+    if (depth > 10) {
+      errors.push('Condition tree depth exceeded maximum allowed security limit (10).');
       return;
     }
 
@@ -125,6 +121,14 @@ export class TriggerStore {
       ];
       if (!validTypes.includes(node.type)) {
         errors.push(`Unknown condition type '${node.type}'.`);
+      }
+
+      // Validate filesystem paths in condition leaves
+      if (node.path && typeof node.path === 'string') {
+        const pathCheck = PathValidator.validatePath(node.path, 'read');
+        if (!pathCheck.allowed && pathCheck.reason_code === 'PATH_TRAVERSAL_DETECTED') {
+          errors.push(`Security violation in condition path: ${pathCheck.message}`);
+        }
       }
       return;
     }
@@ -207,35 +211,20 @@ export class TriggerStore {
     return this.triggers.delete(id);
   }
 
-  public enableTrigger(id: string): TriggerDefinition {
-    const existing = this.triggers.get(id);
-    if (!existing) throw new Error(`Trigger '${id}' not found.`);
-
-    existing.enabled = true;
-    existing.status = 'armed';
-    if (existing.schedule_config) {
-      existing.next_run_at = TriggerScheduler.calculateNextRunAt(
-        existing.schedule_config,
-        new Date(),
-        existing.catch_up
-      );
-    }
-    existing.updated_at = new Date().toISOString();
-    return existing;
+  public clear(): void {
+    this.triggers.clear();
+    this.eventTypeIndex.clear();
+    this.applicationIndex.clear();
+    this.filePathIndex.clear();
+    this.triggersWithSpecificFilters.clear();
   }
 
-  public disableTrigger(id: string): TriggerDefinition {
-    const existing = this.triggers.get(id);
-    if (!existing) throw new Error(`Trigger '${id}' not found.`);
-
-    existing.enabled = false;
-    existing.status = 'disabled';
-    existing.updated_at = new Date().toISOString();
-    return existing;
+  public size(): number {
+    return this.triggers.size;
   }
 
   /**
-   * Efficiently finds triggers that should be evaluated for an incoming event
+   * Finds all armed triggers that should evaluate for the incoming event
    */
   public findTriggersForEvent(
     eventType?: string,
@@ -244,101 +233,148 @@ export class TriggerStore {
   ): TriggerDefinition[] {
     const candidateIds = new Set<string>();
 
-    if (eventType && this.eventTypeIndex.has(eventType.toLowerCase())) {
-      this.eventTypeIndex.get(eventType.toLowerCase())!.forEach((id) => candidateIds.add(id));
+    // 1. Triggers indexed by exact event type
+    if (eventType) {
+      const ids = this.eventTypeIndex.get(eventType.toLowerCase());
+      if (ids) ids.forEach((id) => candidateIds.add(id));
     }
 
-    if (application && this.applicationIndex.has(application.toLowerCase())) {
-      this.applicationIndex.get(application.toLowerCase())!.forEach((id) => candidateIds.add(id));
+    // 2. Triggers indexed by application
+    if (application) {
+      const ids = this.applicationIndex.get(application.toLowerCase());
+      if (ids) ids.forEach((id) => candidateIds.add(id));
     }
 
+    // 3. Triggers indexed by file path
     if (filePath) {
-      const normPath = filePath.toLowerCase().replace(/\\/g, '/');
-      for (const [indexedPath, ids] of this.filePathIndex.entries()) {
-        if (normPath.includes(indexedPath) || indexedPath.includes(normPath)) {
-          ids.forEach((id) => candidateIds.add(id));
+      const normalizedPath = filePath.toLowerCase().replace(/\\/g, '/');
+      const ids = this.filePathIndex.get(normalizedPath);
+      if (ids) ids.forEach((id) => candidateIds.add(id));
+
+      // Also check directory path match
+      this.filePathIndex.forEach((idsSet, pathKey) => {
+        if (normalizedPath.startsWith(pathKey) || pathKey.startsWith(normalizedPath)) {
+          idsSet.forEach((id) => candidateIds.add(id));
         }
-      }
+      });
     }
 
-    // Only include triggers that have NO specific event/app/path filter
-    for (const tr of this.triggers.values()) {
-      if (tr.enabled && (tr.trigger_type === 'event' || tr.trigger_type === 'hybrid')) {
-        if (!this.triggersWithSpecificFilters.has(tr.id)) {
-          candidateIds.add(tr.id);
-        }
+    // 4. Triggers without specific event indexing (evaluate universally)
+    this.triggers.forEach((trigger, id) => {
+      if (!this.triggersWithSpecificFilters.has(id)) {
+        candidateIds.add(id);
       }
-    }
+    });
 
-    return Array.from(candidateIds)
-      .map((id) => this.triggers.get(id)!)
-      .filter((t) => t && t.enabled);
+    const results: TriggerDefinition[] = [];
+    candidateIds.forEach((id) => {
+      const t = this.triggers.get(id);
+      if (t && t.enabled && (t.trigger_type === 'event' || t.trigger_type === 'hybrid')) {
+        results.push(t);
+      }
+    });
+
+    return results;
   }
 
   /**
-   * Finds scheduled triggers that are due for execution at the given time
+   * Finds all scheduled or hybrid triggers that are due to execute at or before `fromTime`
    */
-  public findDueScheduledTriggers(now: Date): TriggerDefinition[] {
+  public findDueScheduledTriggers(fromTime: Date = new Date()): TriggerDefinition[] {
+    const nowIso = fromTime.toISOString();
     const due: TriggerDefinition[] = [];
-    const nowMs = now.getTime();
 
-    for (const tr of this.triggers.values()) {
-      if (!tr.enabled || tr.trigger_type === 'event') continue;
-      if (!tr.next_run_at) continue;
-
-      const nextMs = new Date(tr.next_run_at).getTime();
-      if (nextMs <= nowMs) {
-        due.push(tr);
+    this.triggers.forEach((t) => {
+      if (
+        t.enabled &&
+        (t.trigger_type === 'schedule' || t.trigger_type === 'hybrid') &&
+        t.next_run_at &&
+        t.next_run_at <= nowIso
+      ) {
+        due.push(t);
       }
-    }
+    });
 
     return due;
   }
 
+  // --- Index Management ---
+
   private indexTrigger(trigger: TriggerDefinition): void {
     if (!trigger.condition_tree) return;
-    this.extractAndIndex(trigger.id, trigger.condition_tree);
-  }
 
-  private extractAndIndex(triggerId: string, node: ConditionNode): void {
-    if ('operator' in node && Array.isArray(node.conditions)) {
-      for (const child of node.conditions) {
-        this.extractAndIndex(triggerId, child);
+    let hasIndexedFilter = false;
+    const leaves = this.extractLeaves(trigger.condition_tree);
+
+    for (const leaf of leaves) {
+      if (leaf.type === 'application_active' || leaf.type === 'application_running') {
+        const app = (leaf.application || leaf.value || '').toLowerCase();
+        if (app) {
+          this.addToIndex(this.applicationIndex, app, trigger.id);
+          hasIndexedFilter = true;
+        }
       }
-      return;
+
+      if (leaf.type === 'file_exists' || leaf.type === 'file_not_exists' || leaf.type === 'file_changed') {
+        const path = (leaf.path || leaf.value || '').toLowerCase().replace(/\\/g, '/');
+        if (path) {
+          this.addToIndex(this.filePathIndex, path, trigger.id);
+          hasIndexedFilter = true;
+        }
+      }
+
+      if (leaf.type === 'semantic_event') {
+        const eventType = (leaf.event_type || leaf.value || '').toLowerCase();
+        if (eventType) {
+          this.addToIndex(this.eventTypeIndex, eventType, trigger.id);
+          hasIndexedFilter = true;
+        }
+      }
     }
 
-    if ('type' in node) {
-      const leaf = node as BaseConditionLeaf;
-
-      if (leaf.event_type) {
-        this.addToIndex(this.eventTypeIndex, String(leaf.event_type).toLowerCase(), triggerId);
-        this.triggersWithSpecificFilters.add(triggerId);
-      }
-      if (leaf.application) {
-        this.addToIndex(this.applicationIndex, String(leaf.application).toLowerCase(), triggerId);
-        this.triggersWithSpecificFilters.add(triggerId);
-      }
-      if (leaf.path) {
-        const norm = String(leaf.path).toLowerCase().replace(/\\/g, '/');
-        this.addToIndex(this.filePathIndex, norm, triggerId);
-        this.triggersWithSpecificFilters.add(triggerId);
-      }
+    if (hasIndexedFilter) {
+      this.triggersWithSpecificFilters.add(trigger.id);
     }
   }
 
   private unindexTrigger(trigger: TriggerDefinition): void {
-    const id = trigger.id;
-    for (const set of this.eventTypeIndex.values()) set.delete(id);
-    for (const set of this.applicationIndex.values()) set.delete(id);
-    for (const set of this.filePathIndex.values()) set.delete(id);
-    this.triggersWithSpecificFilters.delete(id);
+    this.triggersWithSpecificFilters.delete(trigger.id);
+
+    this.removeFromMapIndex(this.eventTypeIndex, trigger.id);
+    this.removeFromMapIndex(this.applicationIndex, trigger.id);
+    this.removeFromMapIndex(this.filePathIndex, trigger.id);
   }
 
-  private addToIndex(indexMap: Map<string, Set<string>>, key: string, id: string): void {
-    if (!indexMap.has(key)) {
-      indexMap.set(key, new Set());
+  private addToIndex(map: Map<string, Set<string>>, key: string, id: string): void {
+    let set = map.get(key);
+    if (!set) {
+      set = new Set();
+      map.set(key, set);
     }
-    indexMap.get(key)!.add(id);
+    set.add(id);
+  }
+
+  private removeFromMapIndex(map: Map<string, Set<string>>, id: string): void {
+    map.forEach((set, key) => {
+      set.delete(id);
+      if (set.size === 0) {
+        map.delete(key);
+      }
+    });
+  }
+
+  private extractLeaves(node: ConditionNode): BaseConditionLeaf[] {
+    const leaves: BaseConditionLeaf[] = [];
+
+    const traverse = (n: ConditionNode) => {
+      if ('operator' in n && Array.isArray(n.conditions)) {
+        n.conditions.forEach(traverse);
+      } else if ('type' in n) {
+        leaves.push(n as BaseConditionLeaf);
+      }
+    };
+
+    traverse(node);
+    return leaves;
   }
 }

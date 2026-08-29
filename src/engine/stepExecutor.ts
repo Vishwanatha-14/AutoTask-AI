@@ -1,7 +1,10 @@
 /**
- * AutoTask AI - Step Executor
+ * AutoTask AI - Step Executor with Defense-in-Depth Execution Security Guard
  * 
- * Executes a single attempt of an action against an execution driver with strict timeout bounds.
+ * Executes a single attempt of an action against an execution driver with:
+ * - Pre-execution security guard verification
+ * - Strict timeout bounds
+ * - Non-leaking error categorizations
  */
 
 import {
@@ -9,6 +12,7 @@ import {
   ExecutionErrorCategory,
 } from './types';
 import { ActionRegistry } from './actionRegistry';
+import { ExecutionSecurityGuard } from './security/executionSecurityGuard';
 
 export interface SingleAttemptResult {
   success: boolean;
@@ -20,9 +24,11 @@ export interface SingleAttemptResult {
 
 export class StepExecutor {
   private driver: IExecutionDriver;
+  private securityGuard: ExecutionSecurityGuard;
 
-  constructor(driver: IExecutionDriver) {
+  constructor(driver: IExecutionDriver, securityGuard?: ExecutionSecurityGuard) {
     this.driver = driver;
+    this.securityGuard = securityGuard || new ExecutionSecurityGuard();
   }
 
   public getDriver(): IExecutionDriver {
@@ -33,16 +39,56 @@ export class StepExecutor {
     this.driver = driver;
   }
 
+  public getSecurityGuard(): ExecutionSecurityGuard {
+    return this.securityGuard;
+  }
+
+  public setSecurityGuard(guard: ExecutionSecurityGuard): void {
+    this.securityGuard = guard;
+  }
+
   /**
-   * Executes a single attempt of an action with timeout monitoring
+   * Executes a single attempt of an action with security guarding and timeout monitoring
    */
   public async executeAttempt(
     actionName: string,
     targetElement: string,
     parameters: Record<string, any>,
-    timeoutSeconds: number
+    timeoutSeconds: number,
+    controlOptions: {
+      isEmergencyStop?: boolean;
+      isPaused?: boolean;
+      workflowApprovalStatus?: string;
+    } = {}
   ): Promise<SingleAttemptResult> {
     const startTime = Date.now();
+
+    // Step 31: Execution Security Guard Check (Immediate Pre-Execution Barrier)
+    const securityCheck = this.securityGuard.verifyPreExecution(
+      actionName,
+      targetElement,
+      parameters,
+      controlOptions
+    );
+
+    if (!securityCheck.allowed) {
+      const durationMs = Date.now() - startTime;
+      const errorCat =
+        securityCheck.reason_code === 'EMERGENCY_STOP_ACTIVE'
+          ? ExecutionErrorCategory.EMERGENCY_STOP
+          : securityCheck.reason_code === 'AGENT_PAUSED'
+          ? ExecutionErrorCategory.EXECUTION_PAUSED
+          : ExecutionErrorCategory.SECURITY_POLICY_VIOLATION;
+
+      return {
+        success: false,
+        output: null,
+        errorCategory: errorCat,
+        errorMessage: securityCheck.message,
+        durationMs,
+      };
+    }
+
     const timeoutMs = (timeoutSeconds || ActionRegistry.getDefaultTimeout(actionName)) * 1000;
 
     const abortController = new AbortController();
