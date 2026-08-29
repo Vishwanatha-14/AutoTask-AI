@@ -11,6 +11,10 @@ import {
   ExecutionControlState,
   ExecutionErrorCategory,
   Sanitizer,
+  TriggerEngine,
+  TriggerStore,
+  TriggerDefinition,
+  TriggerErrorCategory,
 } from './src/engine';
 
 dotenv.config();
@@ -453,6 +457,18 @@ setInterval(() => {
     if (semanticEvents.length > 150) semanticEvents.pop();
 
     broadcast('NEW_SEMANTIC_EVENT', newEvt);
+
+    // Phase 8: Pass event to autonomous trigger engine
+    if (typeof triggerEngine !== 'undefined') {
+      triggerEngine
+        .handleEvent(newEvt, {
+          active_application: newEvt.application,
+          active_window_title: newEvt.window_title,
+        })
+        .catch((err) => {
+          console.error('[TriggerEngine] Event handling error:', err);
+        });
+    }
   }
 }, 3500);
 
@@ -682,6 +698,89 @@ const controlState: ExecutionControlState = {
 
 const workflowRunner = new WorkflowRunner('simulation');
 
+// Autonomous Trigger Engine (Phase 8)
+const triggerStore = new TriggerStore();
+
+// Seed initial triggers
+const initialTriggers: TriggerDefinition[] = [
+  {
+    id: 'tr-sales-sync',
+    workflow_id: 'wf-sales-sync',
+    name: 'New Leads File Detected',
+    description: 'Triggers when a new leads CSV file is downloaded or modified in Downloads folder.',
+    enabled: true,
+    trigger_type: 'event',
+    condition_tree: {
+      type: 'file_changed',
+      path: 'C:/Downloads/leads_*.csv',
+    },
+    cooldown_seconds: 60,
+    debounce_ms: 300,
+    max_concurrent_runs: 1,
+  },
+  {
+    id: 'tr-invoice-cron',
+    workflow_id: 'wf-invoice-aggr',
+    name: 'Monday Morning Invoice Aggregation',
+    description: 'Scheduled weekly trigger to batch process supplier invoice attachments.',
+    enabled: true,
+    trigger_type: 'schedule',
+    schedule_config: {
+      type: 'weekly',
+      days: ['MONDAY'],
+      time: '09:00',
+    },
+    cooldown_seconds: 120,
+  },
+  {
+    id: 'tr-daily-crm-sync',
+    workflow_id: 'wf-sales-sync',
+    name: 'Daily Evening CRM Sync',
+    description: 'End-of-day reconciliation trigger at 18:00.',
+    enabled: false,
+    trigger_type: 'schedule',
+    schedule_config: {
+      type: 'daily',
+      time: '18:00',
+    },
+  },
+];
+
+for (const tr of initialTriggers) {
+  try {
+    triggerStore.addTrigger(tr);
+  } catch (err) {
+    console.error('Failed to seed trigger:', err);
+  }
+}
+
+const triggerEngine = new TriggerEngine({
+  store: triggerStore,
+  workflowRunner,
+  workflowLookup: (id) => workflows.find((w) => w.id === id) as any,
+  controlState,
+  onTelemetry: (telemetry) => {
+    broadcast('TRIGGER_EVENT', telemetry);
+    if (
+      telemetry.event_type === 'TRIGGER_DISPATCHED' ||
+      telemetry.event_type === 'TRIGGER_BLOCKED_APPROVAL' ||
+      telemetry.event_type === 'TRIGGER_BLOCKED_EMERGENCY_STOP' ||
+      telemetry.event_type === 'TRIGGER_FAILED'
+    ) {
+      auditLogs.unshift({
+        id: `audit-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        event_type: telemetry.event_type,
+        actor: 'TRIGGER_ENGINE',
+        details: `Trigger '${telemetry.trigger_name || telemetry.trigger_id}': ${telemetry.reason || ''}`,
+        severity: telemetry.event_type === 'TRIGGER_FAILED' ? 'warning' : 'info',
+      });
+    }
+  },
+  enablePeriodicTick: true,
+  tickIntervalMs: 2000,
+});
+
 app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   if (agentState.emergency_stop) {
     return res.status(400).json({ detail: 'Cannot execute workflow while Emergency Stop is engaged.' });
@@ -796,7 +895,111 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   }
 });
 
-// 4. Semantic Events & Audit Logs
+// 4. Autonomous Trigger Engine (Phase 8 API)
+app.get('/api/agent/triggers', (req, res) => {
+  const { workflow_id, enabled } = req.query;
+  let list = triggerStore.listTriggers();
+
+  if (workflow_id && typeof workflow_id === 'string') {
+    list = list.filter((t) => t.workflow_id === workflow_id);
+  }
+
+  if (enabled !== undefined) {
+    const isEnabled = enabled === 'true' || enabled === '1';
+    list = list.filter((t) => t.enabled === isEnabled);
+  }
+
+  res.json(list);
+});
+
+app.get('/api/agent/triggers/status', (req, res) => {
+  res.json(triggerEngine.getEngineStatus());
+});
+
+app.get('/api/agent/triggers/:id', (req, res) => {
+  const trigger = triggerStore.getTrigger(req.params.id);
+  if (!trigger) {
+    return res.status(404).json({ detail: `Trigger '${req.params.id}' not found.` });
+  }
+  res.json(trigger);
+});
+
+app.post('/api/agent/triggers', (req, res) => {
+  try {
+    const newTriggerDef: TriggerDefinition = {
+      ...req.body,
+      id: req.body.id || `tr-${Date.now()}`,
+    };
+
+    const created = triggerStore.addTrigger(newTriggerDef);
+
+    auditLogs.unshift({
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'TRIGGER_CREATED',
+      actor: 'USER_OPERATOR',
+      details: `Created trigger '${created.name}' for workflow '${created.workflow_id}'.`,
+      severity: 'info',
+    });
+
+    broadcast('TRIGGER_CREATED', created);
+    res.status(201).json(created);
+  } catch (err: any) {
+    res.status(400).json({ detail: err.message });
+  }
+});
+
+app.put('/api/agent/triggers/:id', (req, res) => {
+  try {
+    const updated = triggerStore.updateTrigger(req.params.id, req.body);
+    broadcast('TRIGGER_UPDATED', updated);
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ detail: err.message });
+  }
+});
+
+app.delete('/api/agent/triggers/:id', (req, res) => {
+  const success = triggerStore.deleteTrigger(req.params.id);
+  if (!success) {
+    return res.status(404).json({ detail: `Trigger '${req.params.id}' not found.` });
+  }
+
+  broadcast('TRIGGER_DELETED', { id: req.params.id });
+  res.json({ status: 'ok', message: `Trigger '${req.params.id}' deleted.` });
+});
+
+app.post('/api/agent/triggers/:id/enable', (req, res) => {
+  try {
+    const enabled = triggerStore.enableTrigger(req.params.id);
+    broadcast('TRIGGER_ENABLED', enabled);
+    res.json(enabled);
+  } catch (err: any) {
+    res.status(404).json({ detail: err.message });
+  }
+});
+
+app.post('/api/agent/triggers/:id/disable', (req, res) => {
+  try {
+    const disabled = triggerStore.disableTrigger(req.params.id);
+    broadcast('TRIGGER_DISABLED', disabled);
+    res.json(disabled);
+  } catch (err: any) {
+    res.status(404).json({ detail: err.message });
+  }
+});
+
+app.post('/api/agent/triggers/:id/test', (req, res) => {
+  try {
+    const context = req.body || {};
+    const result = triggerEngine.testTrigger(req.params.id, context);
+    res.json(result);
+  } catch (err: any) {
+    res.status(404).json({ detail: err.message });
+  }
+});
+
+// 5. Semantic Events & Audit Logs
 app.get('/api/agent/semantic-events', (req, res) => {
   res.json(semanticEvents);
 });

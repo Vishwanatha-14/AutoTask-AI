@@ -175,6 +175,86 @@ export const agentApi = {
     const res = await fetch(`${API_BASE}/privacy-settings`);
     if (!res.ok) throw new Error('Failed to fetch privacy settings');
     return res.json();
+  },
+
+  // Trigger Engine (Phase 8) API
+  async listTriggers(workflowId?: string, enabled?: boolean): Promise<any[]> {
+    const params = new URLSearchParams();
+    if (workflowId) params.append('workflow_id', workflowId);
+    if (enabled !== undefined) params.append('enabled', String(enabled));
+    const url = params.toString() ? `${API_BASE}/triggers?${params.toString()}` : `${API_BASE}/triggers`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Failed to fetch triggers');
+    return res.json();
+  },
+
+  async getTriggerStatus(): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers/status`);
+    if (!res.ok) throw new Error('Failed to fetch trigger engine status');
+    return res.json();
+  },
+
+  async getTrigger(id: string): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers/${id}`);
+    if (!res.ok) throw new Error(`Failed to fetch trigger ${id}`);
+    return res.json();
+  },
+
+  async createTrigger(trigger: any): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(trigger),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to create trigger' }));
+      throw new Error(err.detail || 'Failed to create trigger');
+    }
+    return res.json();
+  },
+
+  async updateTrigger(id: string, updates: any): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to update trigger' }));
+      throw new Error(err.detail || 'Failed to update trigger');
+    }
+    return res.json();
+  },
+
+  async deleteTrigger(id: string): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers/${id}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error(`Failed to delete trigger ${id}`);
+    return res.json();
+  },
+
+  async enableTrigger(id: string): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers/${id}/enable`, { method: 'POST' });
+    if (!res.ok) throw new Error(`Failed to enable trigger ${id}`);
+    return res.json();
+  },
+
+  async disableTrigger(id: string): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers/${id}/disable`, { method: 'POST' });
+    if (!res.ok) throw new Error(`Failed to disable trigger ${id}`);
+    return res.json();
+  },
+
+  async testTrigger(id: string, context?: any): Promise<any> {
+    const res = await fetch(`${API_BASE}/triggers/${id}/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(context || {}),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to test trigger' }));
+      throw new Error(err.detail || 'Failed to test trigger');
+    }
+    return res.json();
   }
 };
 
