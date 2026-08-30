@@ -7,9 +7,10 @@ interface HeaderProps {
   welcomeText: string;
   onAddNew: () => void;
   onLogin: () => void;
+  isAuthenticating?: boolean;
 }
 
-export function Header({ user, welcomeText, onAddNew, onLogin }: HeaderProps) {
+export function Header({ user, welcomeText, onAddNew, onLogin, isAuthenticating }: HeaderProps) {
   return (
     <header className="px-10 py-8 flex items-end justify-between border-b border-border-subtle bg-black/10 backdrop-blur-sm">
       <div className="welcome-text">
@@ -47,9 +48,17 @@ export function Header({ user, welcomeText, onAddNew, onLogin }: HeaderProps) {
         ) : (
           <button 
             onClick={onLogin}
-            className="flex items-center gap-2 bg-white text-bg-dark px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-zinc-200 active:scale-95 transition-all shadow-lg"
+            disabled={isAuthenticating}
+            className="flex items-center gap-2 bg-white text-bg-dark px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest hover:bg-zinc-200 active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed transition-all shadow-lg"
           >
-            Sign In to Start
+            {isAuthenticating ? (
+              <>
+                <div className="w-3.5 h-3.5 border-2 border-bg-dark border-t-transparent rounded-full animate-spin" />
+                Signing In...
+              </>
+            ) : (
+              'Sign In to Start'
+            )}
           </button>
         )}
       </div>

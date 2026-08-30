@@ -7,6 +7,32 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function formatAuthError(error: any): string {
+  if (!error) return 'An unknown authentication error occurred.';
+  const code = error.code || '';
+  switch (code) {
+    case 'auth/popup-blocked':
+      return 'The sign-in popup was blocked by your browser. Please allow popups for this site or open the application in a new browser window/tab.';
+    case 'auth/popup-closed-by-user':
+      return 'Sign-in cancelled: The authentication popup was closed before completing.';
+    case 'auth/cancelled-popup-request':
+      return 'Another authentication request is already in progress.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized for Firebase Authentication. Please add the current domain to Authorized Domains in Firebase Console > Authentication > Settings.';
+    case 'auth/operation-not-allowed':
+      return 'Google Sign-In is not enabled. Please enable the Google provider in Firebase Console > Authentication > Sign-in method.';
+    case 'auth/network-request-failed':
+      return 'Network connection error during authentication. Please check your internet connection.';
+    case 'auth/invalid-api-key':
+      return 'Invalid Firebase API Key configured.';
+    case 'auth/user-disabled':
+      return 'This user account has been disabled.';
+    default:
+      return error.message || 'Failed to authenticate with Google. Please try again.';
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',

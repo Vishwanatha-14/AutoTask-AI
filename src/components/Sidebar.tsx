@@ -20,6 +20,7 @@ interface SidebarProps {
   user: FirebaseUser | null;
   onLogout: () => void;
   onLogin: () => void;
+  isAuthenticating?: boolean;
 }
 
 const navItems = [
@@ -31,7 +32,7 @@ const navItems = [
   { id: 'settings', label: 'Privacy & Guardrails', icon: Settings },
 ];
 
-export function Sidebar({ activeTab, setActiveTab, user, onLogout, onLogin }: SidebarProps) {
+export function Sidebar({ activeTab, setActiveTab, user, onLogout, onLogin, isAuthenticating }: SidebarProps) {
   return (
     <aside className="w-64 bg-black/40 backdrop-blur-md border-r border-border-subtle flex flex-col h-screen sticky top-0 overflow-y-auto">
       <div className="p-8">
@@ -99,10 +100,20 @@ export function Sidebar({ activeTab, setActiveTab, user, onLogout, onLogin }: Si
         ) : (
           <button 
             onClick={onLogin}
-            className="w-full flex items-center gap-4 px-4 py-4 text-sm font-bold text-bg-dark bg-accent-blue rounded-xl hover:brightness-110 transition-all duration-300 shadow-lg shadow-accent-blue/20"
+            disabled={isAuthenticating}
+            className="w-full flex items-center justify-center gap-3 px-4 py-4 text-sm font-bold text-bg-dark bg-accent-blue rounded-xl hover:brightness-110 active:scale-95 disabled:opacity-60 disabled:cursor-not-allowed transition-all duration-300 shadow-lg shadow-accent-blue/20"
           >
-            <LogIn className="w-5 h-5" />
-            Sign In
+            {isAuthenticating ? (
+              <>
+                <div className="w-4 h-4 border-2 border-bg-dark border-t-transparent rounded-full animate-spin" />
+                <span>Signing In...</span>
+              </>
+            ) : (
+              <>
+                <LogIn className="w-5 h-5" />
+                <span>Sign In</span>
+              </>
+            )}
           </button>
         )}
       </div>
