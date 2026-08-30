@@ -258,42 +258,14 @@ export const agentApi = {
   }
 };
 
-export interface WebSocketEventMessage {
-  type: string;
-  data: any;
-}
+import { agentWebSocket, WebSocketEventMessage } from './agentWebSocket';
+
+export { agentWebSocket } from './agentWebSocket';
+export type { WebSocketEventMessage } from './agentWebSocket';
 
 /**
- * WebSocket helper for real-time telemetry streaming
+ * WebSocket helper for real-time telemetry streaming (delegates to centralized agentWebSocket)
  */
 export function connectAgentWebSocket(onMessage: (event: WebSocketEventMessage) => void): () => void {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${protocol}//${window.location.host}/ws/agent`;
-
-  let socket: WebSocket | null = new WebSocket(wsUrl);
-
-  socket.onmessage = (event) => {
-    try {
-      const parsed = JSON.parse(event.data);
-      if (parsed && typeof parsed === 'object') {
-        const normalized: WebSocketEventMessage = {
-          type: parsed.type || parsed.event || '',
-          data: parsed.data !== undefined ? parsed.data : parsed
-        };
-        onMessage(normalized);
-      }
-    } catch (err) {
-      console.error('WebSocket parse error:', err);
-    }
-  };
-
-  socket.onerror = (err) => {
-    console.warn('WebSocket connection error:', err);
-  };
-
-  return () => {
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.close();
-    }
-  };
+  return agentWebSocket.subscribe(onMessage);
 }

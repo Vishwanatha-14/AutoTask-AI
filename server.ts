@@ -480,7 +480,7 @@ setInterval(() => {
 // REST API Routes
 
 // 1. Health check
-app.get('/health', (req, res) => {
+app.get(['/health', '/api/health'], (req, res) => {
   res.json({ status: 'ok', app: 'AutoTask AI', version: '2.4.0' });
 });
 
@@ -489,7 +489,7 @@ app.get('/api/agent/status', (req, res) => {
   res.json(agentState);
 });
 
-app.post('/api/agent/start', (req, res) => {
+app.post(['/api/agent/start', '/api/agent/observation/start'], (req, res) => {
   if (agentState.emergency_stop) {
     return res.status(400).json({
       detail: 'Cannot start agent while Emergency Stop is engaged. Reset emergency stop first.',
@@ -511,7 +511,7 @@ app.post('/api/agent/start', (req, res) => {
   res.json({ status: 'ok', message: 'Agent observation started.', state: agentState.state });
 });
 
-app.post('/api/agent/pause', (req, res) => {
+app.post(['/api/agent/pause', '/api/agent/observation/pause'], (req, res) => {
   agentState.state = 'paused';
   agentState.pause_learning = true;
 
@@ -528,7 +528,7 @@ app.post('/api/agent/pause', (req, res) => {
   res.json({ status: 'ok', message: 'Agent paused.', state: agentState.state });
 });
 
-app.post('/api/agent/stop', (req, res) => {
+app.post(['/api/agent/stop', '/api/agent/emergency-stop'], (req, res) => {
   agentState.state = 'idle';
   agentState.emergency_stop = true;
   agentState.active_workflow_id = null;
@@ -550,7 +550,7 @@ app.post('/api/agent/stop', (req, res) => {
   });
 });
 
-app.post('/api/agent/reset-emergency-stop', (req, res) => {
+app.post(['/api/agent/reset-emergency-stop', '/api/agent/emergency-stop/reset'], (req, res) => {
   agentState.emergency_stop = false;
   agentState.state = 'idle';
 
@@ -585,7 +585,7 @@ app.get('/api/agent/workflows/:id', (req, res) => {
   res.json(wf);
 });
 
-app.post('/api/agent/mine-workflows', (req, res) => {
+app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) => {
   // Simulate task mining discovery from recorded semantic telemetry
   const miningCandidates = [
     {
@@ -994,7 +994,7 @@ app.delete('/api/agent/triggers/:id', (req, res) => {
 
 app.post('/api/agent/triggers/:id/enable', (req, res) => {
   try {
-    const enabled = triggerStore.enableTrigger(req.params.id);
+    const enabled = triggerStore.updateTrigger(req.params.id, { enabled: true });
     broadcast('TRIGGER_ENABLED', enabled);
     res.json(enabled);
   } catch (err: any) {
@@ -1004,7 +1004,7 @@ app.post('/api/agent/triggers/:id/enable', (req, res) => {
 
 app.post('/api/agent/triggers/:id/disable', (req, res) => {
   try {
-    const disabled = triggerStore.disableTrigger(req.params.id);
+    const disabled = triggerStore.updateTrigger(req.params.id, { enabled: false });
     broadcast('TRIGGER_DISABLED', disabled);
     res.json(disabled);
   } catch (err: any) {
@@ -1029,6 +1029,45 @@ app.get('/api/agent/semantic-events', (req, res) => {
 
 app.get('/api/agent/events', (req, res) => {
   res.json(semanticEvents);
+});
+
+app.post('/api/agent/events', (req, res) => {
+  const event = req.body;
+  if (!event || !event.application) {
+    return res.status(400).json({ detail: 'Invalid event payload' });
+  }
+
+  const normalized: SemanticEvent = {
+    id: event.id || event.event_id || `evt-${Date.now()}`,
+    event_id: event.event_id || event.id || `evt-${Date.now()}`,
+    timestamp: event.timestamp || new Date().toISOString(),
+    application: event.application,
+    window_title: event.window_title || '',
+    element_type: event.element_type || 'element',
+    element_name: event.element_name || '',
+    action_type: event.action_type || 'click',
+    context: event.context || {},
+    sensitivity: event.sensitivity || 'normal',
+  };
+
+  semanticEvents.unshift(normalized);
+  if (semanticEvents.length > 500) semanticEvents.pop();
+
+  agentState.events_captured_count++;
+  broadcast('NEW_SEMANTIC_EVENT', normalized);
+
+  if (typeof triggerEngine !== 'undefined') {
+    triggerEngine
+      .handleEvent(normalized, {
+        active_application: normalized.application,
+        active_window_title: normalized.window_title,
+      })
+      .catch((err) => {
+        console.error('[TriggerEngine] Event handling error:', err);
+      });
+  }
+
+  res.json({ status: 'ok', event: normalized });
 });
 
 app.get('/api/agent/audit-logs', (req, res) => {

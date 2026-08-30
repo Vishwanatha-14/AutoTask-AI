@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { AuditLog, agentApi } from '@/services/agentApi';
+import { AuditLog, agentApi, connectAgentWebSocket } from '@/services/agentApi';
 import { ShieldCheck, AlertOctagon, Info, AlertTriangle, RefreshCw } from 'lucide-react';
 import { motion } from 'motion/react';
 import { cn } from '@/lib/utils';
@@ -22,6 +22,14 @@ export function AuditLogViewer() {
 
   useEffect(() => {
     fetchAuditLogs();
+
+    const unsub = connectAgentWebSocket((msg) => {
+      if (['AGENT_STATUS_CHANGED', 'EMERGENCY_STOP_TRIGGERED', 'WORKFLOW_APPROVED', 'WORKFLOW_REJECTED', 'WORKFLOW_DETECTED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.type)) {
+        agentApi.getAuditLogs().then(setLogs).catch(console.warn);
+      }
+    });
+
+    return unsub;
   }, []);
 
   return (

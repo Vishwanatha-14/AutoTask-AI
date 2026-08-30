@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Workflow, WorkflowStep, agentApi } from '@/services/agentApi';
+import { Workflow, WorkflowStep, agentApi, connectAgentWebSocket } from '@/services/agentApi';
 import { 
   Cpu, 
   CheckCircle2, 
@@ -24,14 +24,17 @@ export function WorkflowApprovalStudio() {
   const [mining, setMining] = useState(false);
   const [inspectWorkflow, setInspectWorkflow] = useState<Workflow | null>(null);
   const [executingId, setExecutingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const fetchWorkflows = async () => {
     setLoading(true);
+    setActionError(null);
     try {
       const data = await agentApi.listWorkflows(filter === 'all' ? undefined : filter);
       setWorkflows(data);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to fetch workflows:', err);
+      setActionError(err.message || 'Failed to load workflows.');
     } finally {
       setLoading(false);
     }
@@ -39,45 +42,64 @@ export function WorkflowApprovalStudio() {
 
   useEffect(() => {
     fetchWorkflows();
+
+    const unsub = connectAgentWebSocket((msg) => {
+      if (['WORKFLOW_DETECTED', 'WORKFLOW_APPROVED', 'WORKFLOW_REJECTED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.type)) {
+        // Silently refresh list from backend
+        agentApi.listWorkflows(filter === 'all' ? undefined : filter)
+          .then(setWorkflows)
+          .catch(console.warn);
+      }
+    });
+
+    return unsub;
   }, [filter]);
 
   const handleMineWorkflows = async () => {
     setMining(true);
+    setActionError(null);
     try {
       await agentApi.mineWorkflows();
       await fetchWorkflows();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Task mining failed:', err);
+      setActionError(err.message || 'Task mining cycle failed.');
     } finally {
       setMining(false);
     }
   };
 
   const handleApprove = async (id: string) => {
+    setActionError(null);
     try {
       await agentApi.approveWorkflow(id);
       await fetchWorkflows();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to approve workflow:', err);
+      setActionError(err.message || 'Failed to approve workflow.');
     }
   };
 
   const handleReject = async (id: string) => {
+    setActionError(null);
     try {
       await agentApi.rejectWorkflow(id);
       await fetchWorkflows();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to reject workflow:', err);
+      setActionError(err.message || 'Failed to reject workflow.');
     }
   };
 
   const handleExecute = async (id: string) => {
     setExecutingId(id);
+    setActionError(null);
     try {
       await agentApi.executeWorkflow(id);
       await fetchWorkflows();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to execute workflow:', err);
+      setActionError(err.message || 'Execution failed or blocked by guardrails.');
     } finally {
       setExecutingId(null);
     }

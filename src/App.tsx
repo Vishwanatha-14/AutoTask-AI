@@ -8,7 +8,7 @@ import { RealTimeEventStream } from './components/RealTimeEventStream';
 import { AuditLogViewer } from './components/AuditLogViewer';
 import { PrivacySettingsView } from './components/PrivacySettingsView';
 import { ReportViewer } from './components/ReportViewer';
-import { agentApi, AgentStatus, connectAgentWebSocket } from './services/agentApi';
+import { agentApi, AgentStatus, connectAgentWebSocket, agentWebSocket } from './services/agentApi';
 import { auth, googleProvider } from './firebase';
 import { 
   onAuthStateChanged, 
@@ -30,7 +30,7 @@ export default function App() {
     detected_workflows_count: 0,
     approved_workflows_count: 0
   });
-  const [wsConnected, setWsConnected] = useState(false);
+  const [wsConnected, setWsConnected] = useState(agentWebSocket.getConnected());
 
   const fetchAgentStatus = async () => {
     try {
@@ -44,15 +44,26 @@ export default function App() {
   useEffect(() => {
     fetchAgentStatus();
 
+    // Track WebSocket connection state
+    const unsubConn = agentWebSocket.onConnectionStateChange((connected) => {
+      setWsConnected(connected);
+    });
+
     // Connect WebSocket for live agent status updates
     const cleanupWs = connectAgentWebSocket((msg) => {
-      setWsConnected(true);
-      if (['AGENT_STATUS_CHANGED', 'EMERGENCY_STOP_TRIGGERED', 'WORKFLOW_DETECTED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.type)) {
+      if (msg.type === 'AGENT_STATUS_CHANGED' && msg.data) {
+        setAgentStatus(prev => ({ ...prev, ...msg.data }));
+      } else if (msg.type === 'EMERGENCY_STOP_TRIGGERED') {
+        setAgentStatus(prev => ({ ...prev, emergency_stop: true, state: 'idle' }));
+      } else if (['WORKFLOW_DETECTED', 'WORKFLOW_APPROVED', 'WORKFLOW_REJECTED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.type)) {
         fetchAgentStatus();
       }
     });
 
-    return cleanupWs;
+    return () => {
+      unsubConn();
+      cleanupWs();
+    };
   }, []);
 
   useEffect(() => {

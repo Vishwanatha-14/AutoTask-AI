@@ -1,28 +1,41 @@
 import React, { useState, useEffect } from 'react';
-import { SemanticEvent, agentApi, connectAgentWebSocket } from '@/services/agentApi';
+import { SemanticEvent, agentApi, connectAgentWebSocket, agentWebSocket } from '@/services/agentApi';
+import { MAX_TELEMETRY_EVENTS } from '@/services/agentWebSocket';
 import { Terminal, Shield, Activity, RefreshCw, Radio } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '@/lib/utils';
 
 export function RealTimeEventStream() {
-  const [events, setEvents] = useState<SemanticEvent[]>([]);
-  const [wsLive, setWsLive] = useState(false);
+  const [events, setEvents] = useState<SemanticEvent[]>(() => agentWebSocket.getEventsBuffer());
+  const [wsLive, setWsLive] = useState(agentWebSocket.getConnected());
 
   useEffect(() => {
-    // 1. Fetch initial semantic events
-    agentApi.getSemanticEvents()
-      .then(setEvents)
-      .catch(err => console.error('Failed to load semantic events:', err));
+    // 1. Fetch initial semantic events if buffer is empty
+    if (agentWebSocket.getEventsBuffer().length === 0) {
+      agentApi.getSemanticEvents()
+        .then((data) => {
+          agentWebSocket.setEventsBuffer(data);
+          setEvents(data.slice(0, MAX_TELEMETRY_EVENTS));
+        })
+        .catch(err => console.error('Failed to load semantic events:', err));
+    }
 
-    // 2. Connect WebSocket
-    const cleanup = connectAgentWebSocket((msg) => {
+    // 2. Connect WebSocket & handle incoming semantic events
+    const unsubConn = agentWebSocket.onConnectionStateChange((connected) => {
+      setWsLive(connected);
+    });
+
+    const unsubMsg = connectAgentWebSocket((msg) => {
       setWsLive(true);
       if (msg.type === 'NEW_SEMANTIC_EVENT' && msg.data) {
-        setEvents(prev => [msg.data, ...prev.slice(0, 99)]);
+        setEvents(prev => [msg.data, ...prev].slice(0, MAX_TELEMETRY_EVENTS));
       }
     });
 
-    return cleanup;
+    return () => {
+      unsubConn();
+      unsubMsg();
+    };
   }, []);
 
   return (
