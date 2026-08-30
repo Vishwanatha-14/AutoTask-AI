@@ -160,134 +160,113 @@ export function Dashboard() {
         ))}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        <div className="lg:col-span-2 space-y-8">
-          <div className="p-8 glass-panel rounded-[2rem]">
-            <div className="flex items-center justify-between mb-8">
-              <div>
-                <h3 className="text-xl font-bold text-white tracking-tight">Task Efficiency</h3>
-                <p className="text-xs text-text-dim uppercase tracking-widest font-bold mt-1">Resource allocation index</p>
-              </div>
-              <select className="text-[10px] font-black uppercase tracking-widest border border-white/10 bg-white/5 rounded-full px-4 py-2 text-white focus:outline-none focus:ring-1 focus:ring-accent-blue/50 transition-all">
-                <option>Insights: Last 7 days</option>
-                <option>Insights: Last 30 days</option>
-              </select>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+        <div className="p-8 glass-panel rounded-[2rem]">
+          <div className="flex items-center justify-between mb-8">
+            <div>
+              <h3 className="text-xl font-bold text-white tracking-tight">Task Efficiency</h3>
+              <p className="text-xs text-text-dim uppercase tracking-widest font-bold mt-1">Resource allocation index</p>
             </div>
-            <div className="h-[350px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={data}>
-                  <defs>
-                    <linearGradient id="colorTasks" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#00D1FF" stopOpacity={0.2}/>
-                      <stop offset="95%" stopColor="#00D1FF" stopOpacity={0}/>
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.03)" />
-                  <XAxis 
-                    dataKey="name" 
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} 
-                  />
-                  <YAxis 
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} 
-                  />
-                  <Tooltip 
-                    contentStyle={{ 
-                      backgroundColor: 'rgba(5, 7, 10, 0.9)', 
-                      borderRadius: '16px', 
-                      border: '1px solid rgba(255, 255, 255, 0.1)', 
-                      backdropFilter: 'blur(10px)',
-                      boxShadow: '0 10px 30px rgba(0,0,0,0.5)'
-                    }}
-                    itemStyle={{ color: '#00D1FF', fontWeight: 700 }}
-                  />
-                  <Area type="monotone" dataKey="tasks" stroke="#00D1FF" fillOpacity={1} fill="url(#colorTasks)" strokeWidth={3} />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
+            <select className="text-[10px] font-black uppercase tracking-widest border border-white/10 bg-white/5 rounded-full px-4 py-2 text-white focus:outline-none focus:ring-1 focus:ring-accent-blue/50 transition-all">
+              <option>Insights: Last 7 days</option>
+              <option>Insights: Last 30 days</option>
+            </select>
           </div>
-
-          <div className="p-8 glass-panel rounded-[2rem]">
-            <div className="flex items-center justify-between mb-8">
-              <h3 className="text-xl font-bold text-white tracking-tight">Saved Resources</h3>
-              <div className="flex items-center gap-2">
-                <div className="w-3 h-3 bg-accent-blue rounded-sm neon-border-blue" />
-                <span className="text-[10px] font-black uppercase text-text-dim tracking-widest">Hours Saved</span>
-              </div>
-            </div>
-            <div className="h-[300px] w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={data}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.03)" />
-                  <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} />
-                  <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} />
-                  <Tooltip 
-                    cursor={{ fill: 'rgba(255,255,255,0.02)' }}
-                    contentStyle={{ 
-                      backgroundColor: 'rgba(5, 7, 10, 0.9)', 
-                      borderRadius: '16px', 
-                      border: '1px solid rgba(255, 255, 255, 0.1)', 
-                      backdropFilter: 'blur(10px)'
-                    }}
-                  />
-                  <Bar dataKey="saved" fill="#00D1FF" radius={[6, 6, 0, 0]} barSize={28} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+          <div className="h-[320px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={data}>
+                <defs>
+                  <linearGradient id="colorTasks" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#00D1FF" stopOpacity={0.2}/>
+                    <stop offset="95%" stopColor="#00D1FF" stopOpacity={0}/>
+                  </linearGradient>
+                </defs>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.03)" />
+                <XAxis 
+                  dataKey="name" 
+                  axisLine={false} 
+                  tickLine={false} 
+                  tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} 
+                />
+                <YAxis 
+                  axisLine={false} 
+                  tickLine={false} 
+                  tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} 
+                />
+                <Tooltip 
+                  contentStyle={{ 
+                    backgroundColor: 'rgba(5, 7, 10, 0.9)', 
+                    borderRadius: '16px', 
+                    border: '1px solid rgba(255, 255, 255, 0.1)', 
+                    backdropFilter: 'blur(10px)',
+                    boxShadow: '0 10px 30px rgba(0,0,0,0.5)'
+                  }}
+                  itemStyle={{ color: '#00D1FF', fontWeight: 700 }}
+                />
+                <Area type="monotone" dataKey="tasks" stroke="#00D1FF" fillOpacity={1} fill="url(#colorTasks)" strokeWidth={3} />
+              </AreaChart>
+            </ResponsiveContainer>
           </div>
         </div>
 
-        <div className="space-y-8">
-          <div className="p-8 glass-panel rounded-[2rem] bg-gradient-to-br from-accent-blue/5 to-purple-500/5 flex flex-col items-center">
-            <div className="relative mb-6">
-              <div className="w-24 h-24 bg-accent-blue/20 rounded-full blur-2xl absolute -inset-2 animate-pulse" />
-              <div className="w-16 h-16 bg-gradient-to-tr from-accent-blue to-purple-500 rounded-full relative z-10 flex items-center justify-center shadow-[0_0_30px_rgba(0,209,255,0.4)]">
-                <Sparkles className="w-7 h-7 text-white animate-bounce" />
-              </div>
+        <div className="p-8 glass-panel rounded-[2rem]">
+          <div className="flex items-center justify-between mb-8">
+            <div>
+              <h3 className="text-xl font-bold text-white tracking-tight">Saved Resources</h3>
+              <p className="text-xs text-text-dim uppercase tracking-widest font-bold mt-1">Operational hours recovered</p>
             </div>
-            <h4 className="text-lg font-black tracking-tight text-white mb-4 italic">Neural Core Active</h4>
-            
-            <div className="text-left w-full max-h-[400px] overflow-y-auto pr-2 custom-scrollbar">
-              <div className="text-text-dim text-xs leading-relaxed space-y-4">
-                <ReactMarkdown 
-                  components={{
-                    p: ({children}) => <p className="mb-3 last:mb-0">{children}</p>,
-                    ul: ({children}) => <ul className="list-disc pl-4 mb-3 space-y-1">{children}</ul>,
-                    li: ({children}) => <li className="text-text-dim/80">{children}</li>,
-                    strong: ({children}) => <strong className="text-accent-blue font-bold">{children}</strong>,
-                    h3: ({children}) => <h3 className="text-white font-black text-[10px] uppercase tracking-widest mt-4 mb-1">{children}</h3>,
-                  }}
-                >
-                  {recommendation || "Analyzing your workflow patterns to identify productivity bottlenecks..."}
-                </ReactMarkdown>
-              </div>
+            <div className="flex items-center gap-2">
+              <div className="w-3 h-3 bg-accent-blue rounded-sm neon-border-blue" />
+              <span className="text-[10px] font-black uppercase text-text-dim tracking-widest">Hours Saved</span>
             </div>
-
-            <button className="w-full bg-white text-bg-dark py-4 rounded-2xl text-[10px] font-black uppercase tracking-[0.2em] hover:bg-accent-blue hover:text-white transition-all duration-300 shadow-xl shadow-black/20 mt-8 group">
-              Deploy Protocol
-              <ArrowRight className="inline-block w-3 h-3 ml-2 group-hover:translate-x-1 transition-transform" />
-            </button>
           </div>
+          <div className="h-[320px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={data}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.03)" />
+                <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} />
+                <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} />
+                <Tooltip 
+                  cursor={{ fill: 'rgba(255,255,255,0.02)' }}
+                  contentStyle={{ 
+                    backgroundColor: 'rgba(5, 7, 10, 0.9)', 
+                    borderRadius: '16px', 
+                    border: '1px solid rgba(255, 255, 255, 0.1)', 
+                    backdropFilter: 'blur(10px)'
+                  }}
+                />
+                <Bar dataKey="saved" fill="#00D1FF" radius={[6, 6, 0, 0]} barSize={28} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      </div>
 
-          <div className="p-8 glass-panel rounded-[2rem]">
-            <h4 className="text-sm font-black uppercase tracking-widest text-white mb-6">Learning Sources</h4>
-            <div className="space-y-4">
-              {[
-                { source: 'Activity Logs', reliability: 'High', color: 'text-accent-blue' },
-                { source: 'External Sync', reliability: 'Medium', color: 'text-purple-400' },
-                { source: 'Manual Tags', reliability: 'Direct', color: 'text-green-400' },
-              ].map((src) => (
-                <div key={src.source} className="flex items-center justify-between group cursor-default">
-                  <span className="text-sm text-text-dim group-hover:text-white transition-colors">{src.source}</span>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+        <div className="lg:col-span-2 p-8 glass-panel rounded-[2rem]">
+          <h4 className="text-sm font-black uppercase tracking-widest text-white mb-6">Learning Sources</h4>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            {[
+              { source: 'Activity Logs', reliability: 'High', color: 'text-accent-blue', desc: 'Real-time telemetry' },
+              { source: 'External Sync', reliability: 'Medium', color: 'text-purple-400', desc: 'Workflow registry' },
+              { source: 'Manual Tags', reliability: 'Direct', color: 'text-green-400', desc: 'User authorizations' },
+            ].map((src) => (
+              <div key={src.source} className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 flex flex-col justify-between hover:border-accent-blue/30 transition-all">
+                <span className="text-sm font-medium text-white mb-1">{src.source}</span>
+                <div className="flex items-center justify-between mt-2 pt-2 border-t border-white/5">
+                  <span className="text-[10px] text-text-dim">{src.desc}</span>
                   <span className={cn("text-[10px] font-black uppercase tracking-widest", src.color)}>{src.reliability}</span>
                 </div>
-              ))}
-            </div>
+              </div>
+            ))}
           </div>
+        </div>
 
+        <div className="p-8 glass-panel rounded-[2rem] flex flex-col justify-between">
+          <div>
+            <h4 className="text-sm font-black uppercase tracking-widest text-white mb-2">Security Status</h4>
+            <p className="text-xs text-text-dim mb-4">Autonomous execution safety guardrails</p>
+          </div>
           <div className="p-4 bg-green-500/5 border border-green-500/20 rounded-2xl flex items-center justify-center gap-3 text-green-400">
             <CheckCircle2 className="w-4 h-4" />
             <span className="text-[10px] font-black uppercase tracking-widest">Encrypted Auth Active</span>
