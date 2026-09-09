@@ -4,6 +4,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 const PORT = 3000;
+const BACKEND_URL = `http://localhost:${PORT}`;
 let backendProcess;
 
 function waitForBackend(url, timeoutMs = 30000) {
@@ -79,8 +80,8 @@ async function createWindow() {
     },
   });
 
-  await waitForBackend(`http://127.0.0.1:${PORT}/api/health`);
-  await window.loadURL(`http://127.0.0.1:${PORT}`);
+  await waitForBackend(`${BACKEND_URL}/api/health`);
+  await window.loadURL(BACKEND_URL);
 }
 
 app.whenReady().then(async () => {
