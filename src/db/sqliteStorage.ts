@@ -34,7 +34,7 @@ export class SQLiteStorage {
   private dbPath: string;
 
   constructor(customPath?: string) {
-    const dataDir = customPath ? path.dirname(customPath) : path.join(process.cwd(), 'data');
+    const dataDir = customPath ? path.dirname(customPath) : process.env.AUTOTASK_DATA_DIR || path.join(process.cwd(), 'data');
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }

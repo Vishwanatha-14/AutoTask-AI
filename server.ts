@@ -32,7 +32,7 @@ dotenv.config();
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 const BIND_HOST = process.env.BIND_HOST || '127.0.0.1';
 
 // Lazy initialize Gemini API client
@@ -105,7 +105,7 @@ interface AuditLog {
 }
 
 // Durable SQLite Storage Instance
-const storage = new SQLiteStorage();
+const storage = new SQLiteStorage(process.env.AUTOTASK_DB_PATH);
 
 // In-Memory Runtime Operational State
 const agentState = {
@@ -1422,7 +1422,7 @@ async function startApp() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.join(process.cwd(), 'dist');
+    const distPath = process.env.AUTOTASK_DIST_DIR || path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

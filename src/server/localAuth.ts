@@ -21,7 +21,7 @@ export class LocalAuthManager {
   private tokenPath: string;
 
   private constructor() {
-    const dataDir = path.join(process.cwd(), 'data');
+    const dataDir = process.env.AUTOTASK_DATA_DIR || path.join(process.cwd(), 'data');
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }
