@@ -13,6 +13,11 @@ export enum ExecutionErrorCategory {
   EXECUTION_PAUSED = 'EXECUTION_PAUSED',
   NON_RETRYABLE_FAILURE = 'NON_RETRYABLE_FAILURE',
   SECURITY_POLICY_VIOLATION = 'SECURITY_POLICY_VIOLATION',
+  TARGET_NOT_FOUND = 'TARGET_NOT_FOUND',
+  ACCESS_DENIED = 'ACCESS_DENIED',
+  CANCELLED = 'CANCELLED',
+  NATIVE_API_ERROR = 'NATIVE_API_ERROR',
+  SECURITY_BLOCKED = 'SECURITY_BLOCKED',
 }
 
 export interface StepRetryConfig {
@@ -62,6 +67,7 @@ export interface StepAttemptTelemetry {
   error_message?: string;
   sanitized_parameters?: Record<string, any>;
   sanitized_output?: any;
+  heal_strategy?: string;
 }
 
 export interface StepExecutionResult {
@@ -100,10 +106,22 @@ export interface WorkflowExecutionContext {
   }>;
 }
 
+export type DriverExecutionStatus =
+  | 'success'
+  | 'failed'
+  | 'target_not_found'
+  | 'timeout'
+  | 'access_denied'
+  | 'cancelled'
+  | 'verification_failed'
+  | 'native_api_error'
+  | 'security_blocked';
+
 export interface ExecutionDriverResult {
-  status: 'success' | 'failed';
+  status: DriverExecutionStatus;
   output: any;
   error?: string;
+  errorCategory?: ExecutionErrorCategory;
   details?: string;
 }
 
@@ -121,4 +139,6 @@ export interface IExecutionDriver {
 export interface ExecutionControlState {
   isEmergencyStop(): boolean;
   isPaused(): boolean;
+  /** Explicit confirmation from the initiating UI, when available. */
+  isUserConfirmed?(): boolean;
 }

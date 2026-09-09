@@ -46,7 +46,7 @@ export class WorkflowRunner {
   private stepExecutor: StepExecutor;
   private driver: IExecutionDriver;
 
-  constructor(mode: 'simulation' | 'native' = 'simulation', customDriver?: IExecutionDriver) {
+  constructor(mode: 'simulation' | 'native' = 'native', customDriver?: IExecutionDriver) {
     if (customDriver) {
       this.driver = customDriver;
     } else {
@@ -157,7 +157,12 @@ export class WorkflowRunner {
 
       callbacks?.onStepStart?.(step.step_order, step.action_name, step.target_element);
 
-      const stepResult = await this.pipeline.executeStep(step, context, controlState);
+      const stepResult = await this.pipeline.executeStep(
+        step,
+        context,
+        controlState,
+        workflow.approval_status
+      );
       stepResults.push(stepResult);
       callbacks?.onStepComplete?.(stepResult);
 

@@ -3,19 +3,21 @@
  * 
  * Executes a single attempt of an action against an execution driver with:
  * - Pre-execution security guard verification
- * - Strict timeout bounds
- * - Non-leaking error categorizations
+ * - Strict timeout bounds & cancellation
+ * - Granular error categorization and status preservation
  */
 
 import {
   IExecutionDriver,
   ExecutionErrorCategory,
+  DriverExecutionStatus,
 } from './types';
 import { ActionRegistry } from './actionRegistry';
 import { ExecutionSecurityGuard } from './security/executionSecurityGuard';
 
 export interface SingleAttemptResult {
   success: boolean;
+  driverStatus?: DriverExecutionStatus;
   output: any;
   errorCategory?: ExecutionErrorCategory;
   errorMessage?: string;
@@ -59,11 +61,12 @@ export class StepExecutor {
       isEmergencyStop?: boolean;
       isPaused?: boolean;
       workflowApprovalStatus?: string;
+      userConfirmed?: boolean;
     } = {}
   ): Promise<SingleAttemptResult> {
     const startTime = Date.now();
 
-    // Step 31: Execution Security Guard Check (Immediate Pre-Execution Barrier)
+    // 1. Execution Security Guard Check (Immediate Pre-Execution Barrier)
     const securityCheck = this.securityGuard.verifyPreExecution(
       actionName,
       targetElement,
@@ -82,6 +85,7 @@ export class StepExecutor {
 
       return {
         success: false,
+        driverStatus: 'security_blocked',
         output: null,
         errorCategory: errorCat,
         errorMessage: securityCheck.message,
@@ -90,7 +94,6 @@ export class StepExecutor {
     }
 
     const timeoutMs = (timeoutSeconds || ActionRegistry.getDefaultTimeout(actionName)) * 1000;
-
     const abortController = new AbortController();
     let timeoutTimer: NodeJS.Timeout | null = null;
 
@@ -115,21 +118,52 @@ export class StepExecutor {
       const driverResult = await Promise.race([executionPromise, timeoutPromise]);
 
       if (timeoutTimer) clearTimeout(timeoutTimer);
-
       const durationMs = Date.now() - startTime;
 
-      if (driverResult.status === 'failed') {
+      if (driverResult.status !== 'success') {
+        let cat = driverResult.errorCategory;
+        if (!cat) {
+          switch (driverResult.status) {
+            case 'target_not_found':
+              cat = ExecutionErrorCategory.TARGET_NOT_FOUND;
+              break;
+            case 'timeout':
+              cat = ExecutionErrorCategory.TIMEOUT;
+              break;
+            case 'access_denied':
+              cat = ExecutionErrorCategory.ACCESS_DENIED;
+              break;
+            case 'cancelled':
+              cat = ExecutionErrorCategory.CANCELLED;
+              break;
+            case 'verification_failed':
+              cat = ExecutionErrorCategory.VERIFICATION_FAILED;
+              break;
+            case 'security_blocked':
+              cat = ExecutionErrorCategory.SECURITY_POLICY_VIOLATION;
+              break;
+            case 'native_api_error':
+              cat = ExecutionErrorCategory.NATIVE_API_ERROR;
+              break;
+            default:
+              cat = ExecutionErrorCategory.ACTION_FAILED;
+              break;
+          }
+        }
+
         return {
           success: false,
+          driverStatus: driverResult.status,
           output: driverResult.output,
-          errorCategory: ExecutionErrorCategory.ACTION_FAILED,
-          errorMessage: driverResult.error || `Action '${actionName}' failed.`,
+          errorCategory: cat,
+          errorMessage: driverResult.error || `Action '${actionName}' returned status '${driverResult.status}'.`,
           durationMs,
         };
       }
 
       return {
         success: true,
+        driverStatus: 'success',
         output: driverResult.output,
         durationMs,
       };
@@ -140,6 +174,7 @@ export class StepExecutor {
       if (err.name === 'TimeoutError' || abortController.signal.aborted) {
         return {
           success: false,
+          driverStatus: 'timeout',
           output: null,
           errorCategory: ExecutionErrorCategory.TIMEOUT,
           errorMessage: `Action '${actionName}' exceeded attempt timeout limit (${timeoutSeconds}s).`,
@@ -149,6 +184,7 @@ export class StepExecutor {
 
       return {
         success: false,
+        driverStatus: 'failed',
         output: null,
         errorCategory: ExecutionErrorCategory.ACTION_FAILED,
         errorMessage: err.message || `Unhandled error during action execution.`,

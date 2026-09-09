@@ -16,21 +16,32 @@ import { StepVerifier } from './stepVerifier';
 import { RetryPolicy } from './retryPolicy';
 import { Sanitizer } from './sanitizer';
 import { ActionRegistry } from './actionRegistry';
+import { IStateProbe } from './verification/types';
+import { WindowsStateProbe } from './verification/windowsStateProbe';
+import { SimulationStateProbe } from './verification/simulationStateProbe';
+import { SimulationDriver } from './drivers/simulationDriver';
+import { SafeHealer, HealStrategyName } from './recovery/safeHealer';
 
 export class ExecutionPipeline {
   private stepExecutor: StepExecutor;
+  private stateProbe: IStateProbe;
 
-  constructor(stepExecutor: StepExecutor) {
+  constructor(stepExecutor: StepExecutor, stateProbe?: IStateProbe) {
     this.stepExecutor = stepExecutor;
+    const driver = stepExecutor.getDriver();
+    this.stateProbe = stateProbe || (driver instanceof SimulationDriver
+      ? new SimulationStateProbe(driver.getStateStore())
+      : new WindowsStateProbe(stepExecutor.getSecurityGuard().getPolicyEngine().getConfig().filesystem));
   }
 
   /**
    * Executes the complete lifecycle of a single workflow step
    */
   public async executeStep(
-    step: StepDefinition,
-    context: WorkflowExecutionContext,
-    controlState?: ExecutionControlState
+  step: StepDefinition,
+  context: WorkflowExecutionContext,
+  controlState?: ExecutionControlState,
+  workflowApprovalStatus?: string
   ): Promise<StepExecutionResult> {
     const stepStartTime = Date.now();
     const telemetry: StepAttemptTelemetry[] = [];
@@ -122,6 +133,7 @@ export class ExecutionPipeline {
 
     let currentAttempt = 1;
     let isSuccess = false;
+    const usedHealStrategies: HealStrategyName[] = [];
 
     while (currentAttempt <= maxAttempts) {
       // Re-verify circuit breaker before each attempt
@@ -144,11 +156,20 @@ export class ExecutionPipeline {
       }
 
       const attemptStart = Date.now();
+      const controlOptions = {
+        isEmergencyStop: controlState?.isEmergencyStop() ?? false,
+        isPaused: controlState?.isPaused() ?? false,
+        workflowApprovalStatus,
+        userConfirmed: controlState?.isUserConfirmed?.() ?? false,
+      };
+      const filePath = resolvedParameters.file_path || resolvedParameters.path || resolvedParameters.destination;
+      const preFileHash = filePath ? (await this.stateProbe.probeFile(filePath)).hash : undefined;
       const attemptResult = await this.stepExecutor.executeAttempt(
         step.action_name,
         step.target_element,
         resolvedParameters,
-        timeoutSec
+        timeoutSec,
+        controlOptions
       );
 
       const attemptEnd = Date.now();
@@ -170,14 +191,65 @@ export class ExecutionPipeline {
       if (attemptResult.success) {
         // Step execution succeeded, run verification
         finalOutput = attemptResult.output;
-        const verif = StepVerifier.verify(
-          step.verification_type,
-          step.expected_result,
-          finalOutput
-        );
+        const verif = await StepVerifier.verify({
+          actionName: step.action_name,
+          targetElement: step.target_element,
+          parameters: resolvedParameters,
+          verificationType: step.verification_type,
+          expectedResult: step.expected_result,
+          driverOutput: finalOutput,
+          preFileHash,
+        }, this.stateProbe);
         verificationResult = verif;
 
         if (verif.status === 'failed') {
+          const heal = SafeHealer.nextStrategy(
+            usedHealStrategies,
+            ExecutionErrorCategory.VERIFICATION_FAILED,
+            step.action_name,
+            resolvedParameters,
+            step.target_element,
+            context
+          );
+          if (heal) {
+            usedHealStrategies.push(heal.strategy);
+            // A healing operation is observable and audited just like a step attempt.
+            telemetry.push({
+              attempt_number: currentAttempt,
+              start_time: new Date().toISOString(),
+              end_time: new Date().toISOString(),
+              duration_ms: 0,
+              status: 'failed',
+              sanitized_parameters: Sanitizer.sanitize(heal.parameterPatches),
+              heal_strategy: heal.strategy,
+            });
+            try {
+              await RetryPolicy.waitWithCancellation(heal.delayMs, controlState);
+              if (heal.strategy === 'wait_and_reprobe') {
+                verificationResult = await StepVerifier.verify({
+                  actionName: step.action_name, targetElement: step.target_element,
+                  parameters: resolvedParameters, verificationType: step.verification_type,
+                  expectedResult: step.expected_result, driverOutput: finalOutput, preFileHash,
+                }, this.stateProbe);
+                if (verificationResult.status === 'passed') { isSuccess = true; break; }
+              } else if (heal.focusTarget) {
+                const focus = await this.stepExecutor.executeAttempt(
+                  'focus_window', heal.focusTarget.window_title || step.target_element,
+                  heal.focusTarget, timeoutSec, controlOptions
+                );
+                if (!focus.success) {
+                  finalError = { category: focus.errorCategory || ExecutionErrorCategory.ACTION_FAILED, message: focus.errorMessage || 'Safe refocus failed.', attempt: currentAttempt };
+                  break;
+                }
+              }
+              resolvedParameters = { ...resolvedParameters, ...heal.parameterPatches };
+              currentAttempt++;
+              continue;
+            } catch (waitErr: any) {
+              finalError = { category: waitErr.message === 'EMERGENCY_STOP_TRIGGERED' ? ExecutionErrorCategory.EMERGENCY_STOP : ExecutionErrorCategory.EXECUTION_PAUSED, message: waitErr.message, attempt: currentAttempt };
+              break;
+            }
+          }
           // Verification failed on this attempt
           const verifErrorCat = ExecutionErrorCategory.VERIFICATION_FAILED;
           const retryDecision = RetryPolicy.shouldRetry(

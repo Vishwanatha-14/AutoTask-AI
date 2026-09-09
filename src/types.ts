@@ -28,6 +28,28 @@ export interface TaskLog {
   status: 'success' | 'error';
 }
 
+export interface SemanticEvent {
+  id: string;
+  event_id: string;
+  timestamp: string;
+  application: string;
+  window_title: string;
+  action_type: string;
+  element_name: string;
+  element_type: string;
+  context: Record<string, any>;
+  sensitivity: string;
+}
+
+export interface AuditLog {
+  id: string;
+  timestamp: string;
+  event_type: string;
+  actor: string;
+  details: string;
+  severity: 'info' | 'warning' | 'critical';
+}
+
 export interface UserProfile {
   uid: string;
   email: string | null;

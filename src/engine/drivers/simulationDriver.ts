@@ -6,6 +6,7 @@
  */
 
 import { IExecutionDriver, ExecutionDriverResult } from '../types';
+import { SimulationStateStore } from '../verification/simulationStateStore';
 
 export interface SimulatedActionOverride {
   shouldFail?: boolean;
@@ -19,6 +20,16 @@ export class SimulationDriver implements IExecutionDriver {
   public readonly name = 'simulation';
   private overrides: Map<string, SimulatedActionOverride> = new Map();
   private actionAttemptCounters: Map<string, number> = new Map();
+  /** Explicit state world used by verification; it is never inferred from output. */
+  private readonly stateStore: SimulationStateStore;
+
+  constructor(stateStore: SimulationStateStore = new SimulationStateStore()) {
+    this.stateStore = stateStore;
+  }
+
+  public getStateStore(): SimulationStateStore {
+    return this.stateStore;
+  }
 
   /**
    * Configure test or scenario overrides for specific actions or step IDs
@@ -93,6 +104,13 @@ export class SimulationDriver implements IExecutionDriver {
       }
     }
 
+    // State mutation is deliberately separate from output generation. Verification
+    // reads this store through SimulationStateProbe, not this response payload.
+    const stateResult = this.stateStore.applyAction(actionName, targetElement, parameters);
+    if (stateResult.status !== 'success') {
+      return { status: stateResult.status === 'target_not_found' ? 'target_not_found' : 'failed', output: stateResult.output, error: stateResult.error };
+    }
+
     // Generate realistic simulated output based on action type
     let output: any = override?.customOutput;
 
@@ -102,8 +120,8 @@ export class SimulationDriver implements IExecutionDriver {
         case 'scan_inbox_attachments':
           output = {
             status: 'success',
-            file_path: parameters.destination || parameters.path || 'C:/Downloads/invoice_statement_2026.pdf',
-            file_size_bytes: 148200,
+            file_path: parameters.destination || parameters.path || stateResult.output.file_path || 'C:/Downloads/invoice_statement_2026.pdf',
+            file_size_bytes: stateResult.output.file_size_bytes || 148200,
             items_found: 1,
           };
           break;
@@ -157,7 +175,10 @@ export class SimulationDriver implements IExecutionDriver {
 
     return {
       status: 'success',
-      output,
+      // Preserve the independently-derived state facts even when a scenario
+      // supplies a presentation payload. This keeps legacy consumers useful
+      // without letting a synthetic status become verification evidence.
+      output: output === undefined ? stateResult.output : { ...stateResult.output, ...output },
       details: `Simulated action '${actionName}' against '${targetElement}' completed successfully.`,
     };
   }

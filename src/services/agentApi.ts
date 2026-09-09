@@ -255,6 +255,32 @@ export const agentApi = {
       throw new Error(err.detail || 'Failed to test trigger');
     }
     return res.json();
+  },
+
+  // Observation Engine (Phase 10) API
+  async getObserverStatus(): Promise<any> {
+    const res = await fetch(`${API_BASE}/observer/status`);
+    if (!res.ok) throw new Error('Failed to fetch observer status');
+    return res.json();
+  },
+
+  async getActiveWindow(): Promise<any> {
+    const res = await fetch(`${API_BASE}/observer/active-window`);
+    if (!res.ok) throw new Error('Failed to fetch active window info');
+    return res.json();
+  },
+
+  async setObserverMode(mode: 'production' | 'simulation', pollingIntervalMs?: number): Promise<any> {
+    const res = await fetch(`${API_BASE}/observer/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode, polling_interval_ms: pollingIntervalMs }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to set observer mode' }));
+      throw new Error(err.detail || 'Failed to set observer mode');
+    }
+    return res.json();
   }
 };
 

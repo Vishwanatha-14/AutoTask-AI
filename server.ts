@@ -20,13 +20,20 @@ import {
   PrivacyFilter,
   AIPromptBoundary,
   ActionRegistry,
+  ObservationEngineManager,
+  WindowsDesktopObserver,
+  SimulationObserver,
+  IObservationProvider,
 } from './src/engine';
+import { SQLiteStorage } from './src/db/sqliteStorage';
+import { localAuth } from './src/server/localAuth';
 
 dotenv.config();
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 const PORT = 3000;
+const BIND_HOST = process.env.BIND_HOST || '127.0.0.1';
 
 // Lazy initialize Gemini API client
 let genAIClient: GoogleGenAI | null = null;
@@ -97,61 +104,19 @@ interface AuditLog {
   severity: 'info' | 'warning' | 'critical';
 }
 
-// In-Memory Data Store
-const agentState: AgentStatus = {
+// Durable SQLite Storage Instance
+const storage = new SQLiteStorage();
+
+// In-Memory Runtime Operational State
+const agentState = {
   state: 'idle',
   emergency_stop: false,
   pause_learning: false,
-  active_workflow_id: null,
-  events_captured_count: 148,
-  detected_workflows_count: 4,
-  approved_workflows_count: 2,
+  active_workflow_id: null as string | null,
 };
 
-const privacySettings = {
-  ignored_apps: ['1Password.exe', 'KeePass.exe', 'Bitwarden.exe', 'banking-portal.internal', 'Signal.exe'],
-  redact_sensitive_inputs: true,
-  threshold_suggest: 0.75,
-  threshold_approval_needed: 0.85,
-  threshold_auto_execute: 0.95,
-};
-
-const auditLogs: AuditLog[] = [
-  {
-    id: 'audit-001',
-    timestamp: new Date(Date.now() - 3600000 * 4).toISOString().replace('T', ' ').slice(0, 19),
-    event_type: 'AGENT_INITIALIZED',
-    actor: 'SYSTEM',
-    details: 'AutoTask AI Desktop Automation Core initialized in sandboxed environment.',
-    severity: 'info',
-  },
-  {
-    id: 'audit-002',
-    timestamp: new Date(Date.now() - 3600000 * 3).toISOString().replace('T', ' ').slice(0, 19),
-    event_type: 'WORKFLOW_MINED',
-    actor: 'PATTERN_MINER',
-    details: "Discovered pattern 'Weekly Sales Report Export' with 94% confidence score.",
-    severity: 'info',
-  },
-  {
-    id: 'audit-003',
-    timestamp: new Date(Date.now() - 3600000 * 2).toISOString().replace('T', ' ').slice(0, 19),
-    event_type: 'GUARDRAIL_CHECK_PASSED',
-    actor: 'GUARDRAILS',
-    details: 'Verification successful: Low risk automation verified without privilege escalation.',
-    severity: 'info',
-  },
-  {
-    id: 'audit-004',
-    timestamp: new Date(Date.now() - 3600000 * 1).toISOString().replace('T', ' ').slice(0, 19),
-    event_type: 'WORKFLOW_APPROVED',
-    actor: 'USER_OPERATOR',
-    details: "User approved automation workflow 'Weekly Sales Report Export' for scheduled execution.",
-    severity: 'info',
-  },
-];
-
-const workflows: Workflow[] = [
+// Seed initial database state if empty
+const defaultWorkflows: Workflow[] = [
   {
     id: 'wf-sales-sync',
     name: 'Sales Data Sync to CRM',
@@ -335,6 +300,120 @@ const workflows: Workflow[] = [
   },
 ];
 
+if (storage.getWorkflowCount() === 0) {
+  for (const wf of defaultWorkflows) {
+    storage.saveWorkflow(wf);
+  }
+}
+
+if (storage.getAuditLogs().length === 0) {
+  const initialLogs: AuditLog[] = [
+    {
+      id: 'audit-001',
+      timestamp: new Date(Date.now() - 3600000 * 4).toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'AGENT_INITIALIZED',
+      actor: 'SYSTEM',
+      details: 'AutoTask AI Desktop Automation Core initialized in local sandboxed environment.',
+      severity: 'info',
+    },
+    {
+      id: 'audit-002',
+      timestamp: new Date(Date.now() - 3600000 * 3).toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_MINED',
+      actor: 'PATTERN_MINER',
+      details: "Discovered pattern 'Weekly Sales Report Export' with 94% confidence score.",
+      severity: 'info',
+    },
+    {
+      id: 'audit-003',
+      timestamp: new Date(Date.now() - 3600000 * 2).toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'GUARDRAIL_CHECK_PASSED',
+      actor: 'GUARDRAILS',
+      details: 'Verification successful: Low risk automation verified without privilege escalation.',
+      severity: 'info',
+    },
+    {
+      id: 'audit-004',
+      timestamp: new Date(Date.now() - 3600000 * 1).toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_APPROVED',
+      actor: 'USER_OPERATOR',
+      details: "User approved automation workflow 'Weekly Sales Report Export' for scheduled execution.",
+      severity: 'info',
+    },
+  ];
+  for (const log of initialLogs) {
+    storage.saveAuditLog(log);
+  }
+}
+
+if (storage.getSemanticEventCount() === 0) {
+  const initialEvents: SemanticEvent[] = [
+    {
+      id: 'evt-001',
+      event_id: 'evt-001',
+      timestamp: new Date(Date.now() - 150000).toISOString(),
+      application: 'EXCEL.EXE',
+      window_title: 'Q3_Operations_Financials.xlsx',
+      action_type: 'edit_cell',
+      element_name: 'Cell [D14]',
+      element_type: 'spreadsheet_cell',
+      context: { formula: '=SUM(D2:D13)', previous_value: '14,200', entered_value: '15,850' },
+      sensitivity: 'normal',
+    },
+    {
+      id: 'evt-002',
+      event_id: 'evt-002',
+      timestamp: new Date(Date.now() - 120000).toISOString(),
+      application: 'chrome.exe',
+      window_title: 'Salesforce Enterprise CRM - Leads',
+      action_type: 'click_button',
+      element_name: 'Export CSV Button',
+      element_type: 'button',
+      context: { button_id: 'btn-export-records', filter: 'active_leads' },
+      sensitivity: 'normal',
+    },
+    {
+      id: 'evt-003',
+      event_id: 'evt-003',
+      timestamp: new Date(Date.now() - 90000).toISOString(),
+      application: 'OUTLOOK.EXE',
+      window_title: 'Invoice_Vendor_Q3_Statement.pdf - Mail',
+      action_type: 'download_attachment',
+      element_name: 'Attachment: Statement_8920.pdf',
+      element_type: 'attachment_icon',
+      context: { file_size: '245KB', destination: 'C:/Downloads/' },
+      sensitivity: 'normal',
+    },
+    {
+      id: 'evt-004',
+      event_id: 'evt-004',
+      timestamp: new Date(Date.now() - 60000).toISOString(),
+      application: 'chrome.exe',
+      window_title: 'Internal Billing Portal - New Ingestion',
+      action_type: 'fill_input',
+      element_name: 'Invoice Reference Number',
+      element_type: 'input_text',
+      context: { entered_value: 'INV-2026-99218' },
+      sensitivity: 'normal',
+    },
+    {
+      id: 'evt-005',
+      event_id: 'evt-005',
+      timestamp: new Date(Date.now() - 30000).toISOString(),
+      application: 'Slack.exe',
+      window_title: '#finance-sync | Slack',
+      action_type: 'send_message',
+      element_name: 'Message Input Field',
+      element_type: 'rich_text_input',
+      context: { entered_value: 'Weekly reconciliation complete.' },
+      sensitivity: 'normal',
+    },
+  ];
+  for (const evt of initialEvents) {
+    storage.saveSemanticEvent(evt);
+  }
+}
+
 const sampleApplications = [
   { app: 'EXCEL.EXE', title: 'Q3_Operations_Financials.xlsx - Microsoft Excel', actions: ['edit_cell', 'apply_formula', 'save_workbook'] },
   { app: 'chrome.exe', title: 'Salesforce Enterprise CRM - Leads Dashboard', actions: ['click_button', 'fill_input', 'export_csv'] },
@@ -343,68 +422,27 @@ const sampleApplications = [
   { app: 'Notepad.exe', title: 'meeting_notes_action_items.txt - Notepad', actions: ['type_text', 'save_file'] },
 ];
 
-const semanticEvents: SemanticEvent[] = [
-  {
-    id: 'evt-001',
-    event_id: 'evt-001',
-    timestamp: new Date(Date.now() - 150000).toISOString(),
-    application: 'EXCEL.EXE',
-    window_title: 'Q3_Operations_Financials.xlsx',
-    action_type: 'edit_cell',
-    element_name: 'Cell [D14]',
-    element_type: 'spreadsheet_cell',
-    context: { formula: '=SUM(D2:D13)', previous_value: '14,200', entered_value: '15,850' },
-    sensitivity: 'normal',
-  },
-  {
-    id: 'evt-002',
-    event_id: 'evt-002',
-    timestamp: new Date(Date.now() - 120000).toISOString(),
-    application: 'chrome.exe',
-    window_title: 'Salesforce Enterprise CRM - Leads',
-    action_type: 'click_button',
-    element_name: 'Export CSV Button',
-    element_type: 'button',
-    context: { button_id: 'btn-export-records', filter: 'active_leads' },
-    sensitivity: 'normal',
-  },
-  {
-    id: 'evt-003',
-    event_id: 'evt-003',
-    timestamp: new Date(Date.now() - 90000).toISOString(),
-    application: 'OUTLOOK.EXE',
-    window_title: 'Invoice_Vendor_Q3_Statement.pdf - Mail',
-    action_type: 'download_attachment',
-    element_name: 'Attachment: Statement_8920.pdf',
-    element_type: 'attachment_icon',
-    context: { file_size: '245KB', destination: 'C:/Downloads/' },
-    sensitivity: 'normal',
-  },
-  {
-    id: 'evt-004',
-    event_id: 'evt-004',
-    timestamp: new Date(Date.now() - 60000).toISOString(),
-    application: 'chrome.exe',
-    window_title: 'Internal Billing Portal - New Ingestion',
-    action_type: 'fill_input',
-    element_name: 'Invoice Reference Number',
-    element_type: 'input_text',
-    context: { entered_value: 'INV-2026-99218' },
-    sensitivity: 'normal',
-  },
-  {
-    id: 'evt-005',
-    event_id: 'evt-005',
-    timestamp: new Date(Date.now() - 30000).toISOString(),
-    application: 'Slack.exe',
-    window_title: '#finance-sync | Slack',
-    action_type: 'send_message',
-    element_name: 'Message Input Field',
-    element_type: 'rich_text_input',
-    context: { entered_value: 'Weekly reconciliation complete.' },
-    sensitivity: 'normal',
-  },
-];
+const defaultPrivacySettings = {
+  ignored_apps: ['1Password.exe', 'KeePass.exe', 'Bitwarden.exe', 'banking-portal.internal', 'Signal.exe'],
+  redact_sensitive_inputs: true,
+  threshold_suggest: 0.75,
+  threshold_approval_needed: 0.85,
+  threshold_auto_execute: 0.95,
+};
+
+let privacySettings = storage.getSetting('privacy_settings', defaultPrivacySettings);
+
+function getAgentStatus(): AgentStatus {
+  return {
+    state: agentState.state,
+    emergency_stop: agentState.emergency_stop,
+    pause_learning: agentState.pause_learning,
+    active_workflow_id: agentState.active_workflow_id,
+    events_captured_count: storage.getSemanticEventCount(),
+    detected_workflows_count: storage.getWorkflowCount(),
+    approved_workflows_count: storage.getWorkflowCount('approved'),
+  };
+}
 
 // Create HTTP Server & WebSocket Server
 const server = http.createServer(app);
@@ -419,11 +457,16 @@ function broadcast(type: string, data: any) {
   });
 }
 
-wss.on('connection', (ws) => {
-  // Send initial handshake
+wss.on('connection', (ws, req) => {
+  if (!localAuth.verifyWebSocketConnection(req)) {
+    ws.close(4001, 'Unauthorized local access');
+    return;
+  }
+
+  // Send initial handshake with authoritative status
   ws.send(JSON.stringify({
     type: 'CONNECTION_ESTABLISHED',
-    data: { message: 'AutoTask AI Telemetry Stream Connected', status: agentState },
+    data: { message: 'AutoTask AI Telemetry Stream Connected', status: getAgentStatus() },
   }));
 
   ws.on('message', (msgData) => {
@@ -438,58 +481,184 @@ wss.on('connection', (ws) => {
   });
 });
 
-// Periodic observation telemetry simulator
-setInterval(() => {
-  if (agentState.state === 'observing' && !agentState.emergency_stop && !agentState.pause_learning) {
-    agentState.events_captured_count += 1;
-    const sample = sampleApplications[Math.floor(Math.random() * sampleApplications.length)];
-    const action = sample.actions[Math.floor(Math.random() * sample.actions.length)];
+// Core Control & Security Engines
+const controlState: ExecutionControlState = {
+  isEmergencyStop: () => agentState.emergency_stop,
+  isPaused: () => agentState.pause_learning,
+};
 
-    const newEvt: SemanticEvent = {
-      id: `evt-${Date.now()}`,
-      event_id: `evt-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      application: sample.app,
-      window_title: sample.title,
-      action_type: action,
-      element_name: `${action.replace('_', ' ')} target`,
-      element_type: 'ui_element',
-      context: { simulated: true, timestamp: Date.now() },
-      sensitivity: 'normal',
-    };
+const securityPolicyEngine = new SecurityPolicyEngine();
+const executionMode: 'native' | 'simulation' =
+  (process.env.EXECUTION_MODE as any) || (process.platform === 'win32' ? 'native' : 'simulation');
+const workflowRunner = new WorkflowRunner(executionMode);
 
-    semanticEvents.unshift(newEvt);
-    if (semanticEvents.length > 150) semanticEvents.pop();
+// Initialize Unified Observation Engine (Windows Desktop Production vs Scripted Simulation)
+const observationManager = ObservationEngineManager.getInstance({
+  mode: (process.env.OBSERVATION_MODE as any) || (process.platform === 'win32' ? 'production' : 'simulation'),
+  pollingIntervalMs: 1500,
+  ignoredApps: privacySettings.ignored_apps,
+});
 
-    broadcast('NEW_SEMANTIC_EVENT', newEvt);
+const activeObserver = observationManager.getProvider();
 
-    // Phase 8: Pass event to autonomous trigger engine
-    if (typeof triggerEngine !== 'undefined') {
-      triggerEngine
-        .handleEvent(newEvt, {
-          active_application: newEvt.application,
-          active_window_title: newEvt.window_title,
-        })
-        .catch((err) => {
-          console.error('[TriggerEngine] Event handling error:', err);
-        });
+// Helper to handle incoming raw or observed semantic events through the strict pipeline:
+// Windows observation -> Privacy filter -> Semantic normalization -> Context extraction -> Trigger engine -> Persistence -> WebSocket telemetry
+function handleObservedSemanticEvent(event: SemanticEvent) {
+  if (agentState.state !== 'observing' || agentState.emergency_stop || agentState.pause_learning) {
+    return;
+  }
+
+  // 1. Privacy filter & sanitization pass before persistence
+  const sanitized = PrivacyFilter.sanitize(event) as SemanticEvent;
+
+  // 2. Persist to local SQLite
+  storage.saveSemanticEvent(sanitized);
+
+  // 3. Broadcast real-time telemetry over WebSocket
+  broadcast('NEW_SEMANTIC_EVENT', sanitized);
+
+  // 4. Autonomous Trigger Engine Dispatch (Phase 8)
+  if (typeof triggerEngine !== 'undefined') {
+    triggerEngine
+      .handleEvent(sanitized, {
+        active_application: sanitized.application,
+        active_window_title: sanitized.window_title,
+      })
+      .catch((err) => {
+        console.error('[TriggerEngine] Event handling error:', err);
+      });
+  }
+}
+
+// Autonomous Trigger Engine (Phase 8)
+const triggerStore = new TriggerStore();
+
+// Seed or load triggers from SQLite
+const initialTriggers: TriggerDefinition[] = [
+  {
+    id: 'tr-sales-sync',
+    workflow_id: 'wf-sales-sync',
+    name: 'New Leads File Detected',
+    description: 'Triggers when a new leads CSV file is downloaded or modified in Downloads folder.',
+    enabled: true,
+    trigger_type: 'event',
+    condition_tree: {
+      type: 'file_changed',
+      path: 'C:/Downloads/leads_*.csv',
+    },
+    cooldown_seconds: 60,
+    debounce_ms: 300,
+    max_concurrent_runs: 1,
+  },
+  {
+    id: 'tr-invoice-cron',
+    workflow_id: 'wf-invoice-aggr',
+    name: 'Monday Morning Invoice Aggregation',
+    description: 'Scheduled weekly trigger to batch process supplier invoice attachments.',
+    enabled: true,
+    trigger_type: 'schedule',
+    schedule_config: {
+      type: 'weekly',
+      days: ['MONDAY'],
+      time: '09:00',
+    },
+    cooldown_seconds: 120,
+  },
+  {
+    id: 'tr-daily-crm-sync',
+    workflow_id: 'wf-sales-sync',
+    name: 'Daily Evening CRM Sync',
+    description: 'End-of-day reconciliation trigger at 18:00.',
+    enabled: false,
+    trigger_type: 'schedule',
+    schedule_config: {
+      type: 'daily',
+      time: '18:00',
+    },
+  },
+];
+
+const persistedTriggers = storage.getTriggers();
+if (persistedTriggers.length === 0) {
+  for (const tr of initialTriggers) {
+    storage.saveTrigger(tr);
+    try {
+      triggerStore.addTrigger(tr);
+    } catch (err) {
+      console.error('Failed to seed trigger:', err);
     }
   }
-}, 3500);
+} else {
+  for (const tr of persistedTriggers) {
+    try {
+      triggerStore.addTrigger(tr);
+    } catch (err) {
+      console.error('Failed to load trigger from database:', err);
+    }
+  }
+}
+
+const triggerEngine = new TriggerEngine({
+  store: triggerStore,
+  workflowRunner,
+  workflowLookup: (id) => storage.getWorkflowById(id) as any,
+  controlState,
+  onTelemetry: (telemetry) => {
+    broadcast('TRIGGER_EVENT', telemetry);
+    if (
+      telemetry.event_type === 'TRIGGER_DISPATCHED' ||
+      telemetry.event_type === 'TRIGGER_BLOCKED_APPROVAL' ||
+      telemetry.event_type === 'TRIGGER_BLOCKED_EMERGENCY_STOP' ||
+      telemetry.event_type === 'TRIGGER_FAILED'
+    ) {
+      const logEntry: AuditLog = {
+        id: `audit-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        event_type: telemetry.event_type,
+        actor: 'TRIGGER_ENGINE',
+        details: `Trigger '${telemetry.trigger_name || telemetry.trigger_id}': ${telemetry.reason || ''}`,
+        severity: telemetry.event_type === 'TRIGGER_FAILED' ? 'warning' : 'info',
+      };
+      storage.saveAuditLog(logEntry);
+    }
+  },
+  enablePeriodicTick: true,
+  tickIntervalMs: 2000,
+});
 
 // REST API Routes
 
-// 1. Health check
+// 1. Health check (public unauthenticated endpoint)
 app.get(['/health', '/api/health'], (req, res) => {
-  res.json({ status: 'ok', app: 'AutoTask AI', version: '2.4.0' });
+  res.json({ status: 'ok', app: 'AutoTask AI', version: '1.0.3' });
 });
 
-// 2. Agent Status & Controls
+// 2. Local Session Handshake
+app.get('/api/auth/session', (req, res) => {
+  const isLoop = localAuth.isLoopback(req);
+  const sessionToken = localAuth.generateSessionToken();
+  res.cookie('autotask_session', sessionToken, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: false,
+    maxAge: 7 * 86400000,
+  });
+  res.json({
+    status: 'ok',
+    session_token: sessionToken,
+    is_loopback: isLoop,
+  });
+});
+
+// Apply Local Authentication Gatekeeper to all /api/agent routes
+app.use('/api/agent', localAuth.authMiddleware);
+
+// 3. Agent Status & Controls
 app.get('/api/agent/status', (req, res) => {
-  res.json(agentState);
+  res.json(getAgentStatus());
 });
 
-app.post(['/api/agent/start', '/api/agent/observation/start'], (req, res) => {
+app.post(['/api/agent/start', '/api/agent/observation/start'], async (req, res) => {
   if (agentState.emergency_stop) {
     return res.status(400).json({
       detail: 'Cannot start agent while Emergency Stop is engaged. Reset emergency stop first.',
@@ -498,55 +667,95 @@ app.post(['/api/agent/start', '/api/agent/observation/start'], (req, res) => {
   agentState.state = 'observing';
   agentState.pause_learning = false;
 
-  auditLogs.unshift({
+  try {
+    // Start unified observation provider (Windows Desktop native or Simulation)
+    await activeObserver.start(
+      (event) => {
+        handleObservedSemanticEvent(event);
+      },
+      (err) => {
+        console.error('[ObservationEngine] Error during desktop observation:', err);
+      }
+    );
+  } catch (err: any) {
+    console.warn('[ObservationEngine] Observation startup note:', err.message);
+  }
+
+  const log: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'OBSERVATION_STARTED',
     actor: 'USER_OPERATOR',
-    details: 'User initiated active desktop observation and semantic telemetry capture.',
+    details: `User initiated active desktop observation [Mode: ${activeObserver.mode}, Engine: ${activeObserver.engineName}].`,
     severity: 'info',
-  });
+  };
+  storage.saveAuditLog(log);
 
   broadcast('AGENT_STATUS_CHANGED', { state: agentState.state, emergency_stop: false });
-  res.json({ status: 'ok', message: 'Agent observation started.', state: agentState.state });
+  res.json({
+    status: 'ok',
+    message: 'Agent observation started.',
+    state: agentState.state,
+    observer: activeObserver.getStatus(),
+  });
 });
 
-app.post(['/api/agent/pause', '/api/agent/observation/pause'], (req, res) => {
+app.post(['/api/agent/pause', '/api/agent/observation/pause'], async (req, res) => {
   agentState.state = 'paused';
   agentState.pause_learning = true;
 
-  auditLogs.unshift({
+  try {
+    await activeObserver.stop();
+  } catch (err) {
+    console.error('[ObservationEngine] Error stopping observer on pause:', err);
+  }
+
+  const log: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'OBSERVATION_PAUSED',
     actor: 'USER_OPERATOR',
     details: 'User paused agent observation and learning loop.',
     severity: 'info',
-  });
+  };
+  storage.saveAuditLog(log);
 
   broadcast('AGENT_STATUS_CHANGED', { state: agentState.state, pause_learning: true });
-  res.json({ status: 'ok', message: 'Agent paused.', state: agentState.state });
+  res.json({
+    status: 'ok',
+    message: 'Agent paused.',
+    state: agentState.state,
+    observer: activeObserver.getStatus(),
+  });
 });
 
-app.post(['/api/agent/stop', '/api/agent/emergency-stop'], (req, res) => {
+app.post(['/api/agent/stop', '/api/agent/emergency-stop'], async (req, res) => {
   agentState.state = 'idle';
   agentState.emergency_stop = true;
   agentState.active_workflow_id = null;
 
-  auditLogs.unshift({
+  try {
+    await activeObserver.stop();
+  } catch (err) {
+    console.error('[ObservationEngine] Error stopping observer on emergency stop:', err);
+  }
+
+  const log: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'EMERGENCY_KILLSWITCH_TRIGGERED',
     actor: 'USER_OPERATOR',
-    details: 'CRITICAL: Emergency killswitch engaged. All active executions and learning loops severed immediately.',
+    details: 'CRITICAL: Emergency killswitch engaged. All active executions and observation severed immediately.',
     severity: 'critical',
-  });
+  };
+  storage.saveAuditLog(log);
 
   broadcast('EMERGENCY_STOP_TRIGGERED', { state: 'idle', emergency_stop: true });
   res.json({
     status: 'ok',
     message: 'EMERGENCY STOP ENGAGED. All execution and observation terminated immediately.',
     state: 'idle',
+    observer: activeObserver.getStatus(),
   });
 });
 
@@ -554,31 +763,34 @@ app.post(['/api/agent/reset-emergency-stop', '/api/agent/emergency-stop/reset'],
   agentState.emergency_stop = false;
   agentState.state = 'idle';
 
-  auditLogs.unshift({
+  const log: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'EMERGENCY_STOP_DISENGAGED',
     actor: 'USER_OPERATOR',
     details: 'Emergency stop disengaged. Guardrails verified and returned to idle baseline.',
     severity: 'warning',
-  });
+  };
+  storage.saveAuditLog(log);
 
   broadcast('AGENT_STATUS_CHANGED', { state: 'idle', emergency_stop: false });
-  res.json({ status: 'ok', message: 'Emergency stop disengaged. Agent returned to idle state.' });
+  res.json({
+    status: 'ok',
+    message: 'Emergency stop disengaged. Agent returned to idle state.',
+    observer: activeObserver.getStatus(),
+  });
 });
 
-// 3. Workflows Management & Task Mining
+// 4. Workflows Management & Task Mining
 app.get('/api/agent/workflows', (req, res) => {
   const { status } = req.query;
-  if (status && typeof status === 'string' && status !== 'all') {
-    const filtered = workflows.filter((w) => w.approval_status === status);
-    return res.json(filtered);
-  }
-  res.json(workflows);
+  const statusStr = typeof status === 'string' ? status : undefined;
+  const list = storage.getWorkflows(statusStr);
+  res.json(list);
 });
 
 app.get('/api/agent/workflows/:id', (req, res) => {
-  const wf = workflows.find((w) => w.id === req.params.id);
+  const wf = storage.getWorkflowById(req.params.id);
   if (!wf) {
     return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
   }
@@ -586,7 +798,6 @@ app.get('/api/agent/workflows/:id', (req, res) => {
 });
 
 app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) => {
-  // Simulate task mining discovery from recorded semantic telemetry
   const miningCandidates = [
     {
       name: 'Google Sheets to Slack Notification',
@@ -636,155 +847,64 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
     })),
   };
 
-  workflows.unshift(newWf);
-  agentState.detected_workflows_count = workflows.length;
+  storage.saveWorkflow(newWf);
 
-  auditLogs.unshift({
+  const log: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'WORKFLOW_MINED',
     actor: 'PATTERN_MINER',
     details: `Task mining discovered new workflow candidate '${newWf.name}' with ${(newWf.confidence_score * 100).toFixed(0)}% confidence.`,
     severity: 'info',
-  });
+  };
+  storage.saveAuditLog(log);
 
   broadcast('WORKFLOW_DETECTED', newWf);
-  res.json(workflows);
+  res.json(storage.getWorkflows());
 });
 
 app.post('/api/agent/workflows/:id/approve', (req, res) => {
-  const wf = workflows.find((w) => w.id === req.params.id);
+  const wf = storage.getWorkflowById(req.params.id);
   if (!wf) {
     return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
   }
 
-  wf.approval_status = 'approved';
-  agentState.approved_workflows_count = workflows.filter((w) => w.approval_status === 'approved').length;
+  storage.updateWorkflowApproval(req.params.id, 'approved');
 
-  auditLogs.unshift({
+  const log: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'WORKFLOW_APPROVED',
     actor: 'USER_OPERATOR',
     details: `Workflow '${wf.name}' granted execution authorization.`,
     severity: 'info',
-  });
+  };
+  storage.saveAuditLog(log);
 
   broadcast('WORKFLOW_APPROVED', { workflow_id: wf.id, name: wf.name });
   res.json({ status: 'ok', message: `Workflow '${wf.name}' approved for automation.`, workflow_id: wf.id });
 });
 
 app.post('/api/agent/workflows/:id/reject', (req, res) => {
-  const wf = workflows.find((w) => w.id === req.params.id);
+  const wf = storage.getWorkflowById(req.params.id);
   if (!wf) {
     return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
   }
 
-  wf.approval_status = 'rejected';
-  agentState.approved_workflows_count = workflows.filter((w) => w.approval_status === 'approved').length;
+  storage.updateWorkflowApproval(req.params.id, 'rejected');
 
-  auditLogs.unshift({
+  const log: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'WORKFLOW_REJECTED',
     actor: 'USER_OPERATOR',
     details: `Workflow '${wf.name}' rejected by operator.`,
     severity: 'info',
-  });
+  };
+  storage.saveAuditLog(log);
 
   broadcast('WORKFLOW_REJECTED', { workflow_id: wf.id, name: wf.name });
   res.json({ status: 'ok', message: `Workflow '${wf.name}' rejected.`, workflow_id: wf.id });
-});
-
-const controlState: ExecutionControlState = {
-  isEmergencyStop: () => agentState.emergency_stop,
-  isPaused: () => agentState.pause_learning,
-};
-
-const securityPolicyEngine = new SecurityPolicyEngine();
-const workflowRunner = new WorkflowRunner('simulation');
-
-// Autonomous Trigger Engine (Phase 8)
-const triggerStore = new TriggerStore();
-
-// Seed initial triggers
-const initialTriggers: TriggerDefinition[] = [
-  {
-    id: 'tr-sales-sync',
-    workflow_id: 'wf-sales-sync',
-    name: 'New Leads File Detected',
-    description: 'Triggers when a new leads CSV file is downloaded or modified in Downloads folder.',
-    enabled: true,
-    trigger_type: 'event',
-    condition_tree: {
-      type: 'file_changed',
-      path: 'C:/Downloads/leads_*.csv',
-    },
-    cooldown_seconds: 60,
-    debounce_ms: 300,
-    max_concurrent_runs: 1,
-  },
-  {
-    id: 'tr-invoice-cron',
-    workflow_id: 'wf-invoice-aggr',
-    name: 'Monday Morning Invoice Aggregation',
-    description: 'Scheduled weekly trigger to batch process supplier invoice attachments.',
-    enabled: true,
-    trigger_type: 'schedule',
-    schedule_config: {
-      type: 'weekly',
-      days: ['MONDAY'],
-      time: '09:00',
-    },
-    cooldown_seconds: 120,
-  },
-  {
-    id: 'tr-daily-crm-sync',
-    workflow_id: 'wf-sales-sync',
-    name: 'Daily Evening CRM Sync',
-    description: 'End-of-day reconciliation trigger at 18:00.',
-    enabled: false,
-    trigger_type: 'schedule',
-    schedule_config: {
-      type: 'daily',
-      time: '18:00',
-    },
-  },
-];
-
-for (const tr of initialTriggers) {
-  try {
-    triggerStore.addTrigger(tr);
-  } catch (err) {
-    console.error('Failed to seed trigger:', err);
-  }
-}
-
-const triggerEngine = new TriggerEngine({
-  store: triggerStore,
-  workflowRunner,
-  workflowLookup: (id) => workflows.find((w) => w.id === id) as any,
-  controlState,
-  onTelemetry: (telemetry) => {
-    broadcast('TRIGGER_EVENT', telemetry);
-    if (
-      telemetry.event_type === 'TRIGGER_DISPATCHED' ||
-      telemetry.event_type === 'TRIGGER_BLOCKED_APPROVAL' ||
-      telemetry.event_type === 'TRIGGER_BLOCKED_EMERGENCY_STOP' ||
-      telemetry.event_type === 'TRIGGER_FAILED'
-    ) {
-      auditLogs.unshift({
-        id: `audit-${Date.now()}`,
-        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-        event_type: telemetry.event_type,
-        actor: 'TRIGGER_ENGINE',
-        details: `Trigger '${telemetry.trigger_name || telemetry.trigger_id}': ${telemetry.reason || ''}`,
-        severity: telemetry.event_type === 'TRIGGER_FAILED' ? 'warning' : 'info',
-      });
-    }
-  },
-  enablePeriodicTick: true,
-  tickIntervalMs: 2000,
 });
 
 app.post('/api/agent/workflows/:id/execute', async (req, res) => {
@@ -792,7 +912,7 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
     return res.status(400).json({ detail: 'Cannot execute workflow while Emergency Stop is engaged.' });
   }
 
-  const wf = workflows.find((w) => w.id === req.params.id);
+  const wf = storage.getWorkflowById(req.params.id);
   if (!wf) {
     return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
   }
@@ -806,14 +926,15 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   // Security Policy Check
   const securityDecision = securityPolicyEngine.evaluateWorkflowDefinition(wf as any);
   if (!securityDecision.allowed) {
-    auditLogs.unshift({
+    const log: AuditLog = {
       id: `audit-${Date.now()}`,
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'SECURITY_POLICY_BLOCKED',
       actor: 'SECURITY_GUARD',
       details: `Execution rejected: ${securityDecision.message} [${securityDecision.reason_code}]`,
       severity: 'warning',
-    });
+    };
+    storage.saveAuditLog(log);
     return res.status(403).json({
       detail: `Execution rejected by security policy: ${securityDecision.message}`,
       reason_code: securityDecision.reason_code,
@@ -826,14 +947,15 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
 
   broadcast('EXECUTION_STARTED', { workflow_id: wf.id, name: wf.name });
 
-  auditLogs.unshift({
+  const startLog: AuditLog = {
     id: `audit-${Date.now()}`,
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'WORKFLOW_EXECUTION_STARTED',
     actor: 'AUTOMATION_RUNNER',
-    details: `Started Phase 7 automation execution for '${wf.name}' with ${wf.steps.length} steps.`,
+    details: `Started automation execution for '${wf.name}' with ${wf.steps.length} steps.`,
     severity: 'info',
-  });
+  };
+  storage.saveAuditLog(startLog);
 
   const summary = await workflowRunner.executeWorkflow(
     wf as any,
@@ -859,15 +981,29 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   agentState.state = prevState === 'executing' ? 'idle' : prevState;
   agentState.active_workflow_id = null;
 
+  // Persist execution summary to SQLite
+  storage.saveExecution({
+    id: summary.execution_id,
+    workflow_id: wf.id,
+    execution_status: summary.status,
+    total_duration_ms: summary.total_duration_ms,
+    completed_steps: summary.completed_steps,
+    total_steps: summary.total_steps,
+    error: summary.error,
+    results: summary.step_results,
+    executed_at: new Date().toISOString(),
+  });
+
   if (summary.status === 'success') {
-    auditLogs.unshift({
+    const completeLog: AuditLog = {
       id: `audit-${Date.now()}`,
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_EXECUTION_COMPLETED',
       actor: 'AUTOMATION_RUNNER',
       details: `Successfully completed execution of '${wf.name}' in ${summary.total_duration_ms}ms (${summary.completed_steps}/${summary.total_steps} steps).`,
       severity: 'info',
-    });
+    };
+    storage.saveAuditLog(completeLog);
 
     broadcast('EXECUTION_COMPLETED', {
       workflow_id: wf.id,
@@ -889,14 +1025,15 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
     const errorDetail = summary.error?.message || 'Workflow execution failed.';
     const errorCategory = summary.error?.category || ExecutionErrorCategory.ACTION_FAILED;
 
-    auditLogs.unshift({
+    const failLog: AuditLog = {
       id: `audit-${Date.now()}`,
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_EXECUTION_FAILED',
       actor: 'AUTOMATION_RUNNER',
       details: `Execution failed for '${wf.name}' at step ${summary.error?.failed_step_order || 'unknown'} [${errorCategory}]: ${errorDetail}`,
       severity: 'warning',
-    });
+    };
+    storage.saveAuditLog(failLog);
 
     broadcast('EXECUTION_FAILED', {
       workflow_id: wf.id,
@@ -918,7 +1055,7 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   }
 });
 
-// 4. Autonomous Trigger Engine (Phase 8 API)
+// 5. Autonomous Trigger Engine (Phase 8 API)
 app.get('/api/agent/triggers', (req, res) => {
   const { workflow_id, enabled } = req.query;
   let list = triggerStore.listTriggers();
@@ -955,15 +1092,17 @@ app.post('/api/agent/triggers', (req, res) => {
     };
 
     const created = triggerStore.addTrigger(newTriggerDef);
+    storage.saveTrigger(created);
 
-    auditLogs.unshift({
+    const log: AuditLog = {
       id: `audit-${Date.now()}`,
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'TRIGGER_CREATED',
       actor: 'USER_OPERATOR',
       details: `Created trigger '${created.name}' for workflow '${created.workflow_id}'.`,
       severity: 'info',
-    });
+    };
+    storage.saveAuditLog(log);
 
     broadcast('TRIGGER_CREATED', created);
     res.status(201).json(created);
@@ -975,6 +1114,7 @@ app.post('/api/agent/triggers', (req, res) => {
 app.put('/api/agent/triggers/:id', (req, res) => {
   try {
     const updated = triggerStore.updateTrigger(req.params.id, req.body);
+    storage.saveTrigger(updated);
     broadcast('TRIGGER_UPDATED', updated);
     res.json(updated);
   } catch (err: any) {
@@ -987,6 +1127,7 @@ app.delete('/api/agent/triggers/:id', (req, res) => {
   if (!success) {
     return res.status(404).json({ detail: `Trigger '${req.params.id}' not found.` });
   }
+  storage.deleteTrigger(req.params.id);
 
   broadcast('TRIGGER_DELETED', { id: req.params.id });
   res.json({ status: 'ok', message: `Trigger '${req.params.id}' deleted.` });
@@ -995,6 +1136,7 @@ app.delete('/api/agent/triggers/:id', (req, res) => {
 app.post('/api/agent/triggers/:id/enable', (req, res) => {
   try {
     const enabled = triggerStore.updateTrigger(req.params.id, { enabled: true });
+    storage.saveTrigger(enabled);
     broadcast('TRIGGER_ENABLED', enabled);
     res.json(enabled);
   } catch (err: any) {
@@ -1005,6 +1147,7 @@ app.post('/api/agent/triggers/:id/enable', (req, res) => {
 app.post('/api/agent/triggers/:id/disable', (req, res) => {
   try {
     const disabled = triggerStore.updateTrigger(req.params.id, { enabled: false });
+    storage.saveTrigger(disabled);
     broadcast('TRIGGER_DISABLED', disabled);
     res.json(disabled);
   } catch (err: any) {
@@ -1022,13 +1165,9 @@ app.post('/api/agent/triggers/:id/test', (req, res) => {
   }
 });
 
-// 5. Semantic Events & Audit Logs
-app.get('/api/agent/semantic-events', (req, res) => {
-  res.json(semanticEvents);
-});
-
-app.get('/api/agent/events', (req, res) => {
-  res.json(semanticEvents);
+// 6. Semantic Events & Audit Logs
+app.get(['/api/agent/semantic-events', '/api/agent/events'], (req, res) => {
+  res.json(storage.getSemanticEvents(100));
 });
 
 app.post('/api/agent/events', (req, res) => {
@@ -1050,10 +1189,7 @@ app.post('/api/agent/events', (req, res) => {
     sensitivity: event.sensitivity || 'normal',
   };
 
-  semanticEvents.unshift(normalized);
-  if (semanticEvents.length > 500) semanticEvents.pop();
-
-  agentState.events_captured_count++;
+  storage.saveSemanticEvent(normalized);
   broadcast('NEW_SEMANTIC_EVENT', normalized);
 
   if (typeof triggerEngine !== 'undefined') {
@@ -1071,10 +1207,10 @@ app.post('/api/agent/events', (req, res) => {
 });
 
 app.get('/api/agent/audit-logs', (req, res) => {
-  res.json(auditLogs);
+  res.json(storage.getAuditLogs(200));
 });
 
-// 5. Settings & Privacy
+// 7. Settings & Privacy
 app.get('/api/agent/privacy-settings', (req, res) => {
   res.json(privacySettings);
 });
@@ -1114,10 +1250,52 @@ app.post('/api/agent/security/sanitize', (req, res) => {
   res.json({ sanitized, classification: PrivacyFilter.classify(req.body) });
 });
 
+// Phase 10: Observation Engine Diagnostic & Windows Inspection API
+app.get('/api/agent/observer/status', (req, res) => {
+  res.json(observationManager.getStatus());
+});
+
+app.get('/api/agent/observer/active-window', async (req, res) => {
+  try {
+    const win = await observationManager.getProvider().getActiveWindow();
+    res.json({ status: 'ok', window: win });
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', error: err.message });
+  }
+});
+
+app.post('/api/agent/observer/mode', (req, res) => {
+  const { mode, polling_interval_ms } = req.body || {};
+  if (mode !== 'production' && mode !== 'simulation') {
+    return res.status(400).json({ detail: "Mode must be either 'production' or 'simulation'" });
+  }
+
+  observationManager.setMode(mode, {
+    pollingIntervalMs: polling_interval_ms,
+    ignoredApps: privacySettings.ignored_apps,
+  });
+
+  const log: AuditLog = {
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'OBSERVER_MODE_CHANGED',
+    actor: 'USER_OPERATOR',
+    details: `Observer mode switched to ${mode}. Engine: ${observationManager.getProvider().engineName}`,
+    severity: 'info',
+  };
+  storage.saveAuditLog(log);
+
+  res.json({
+    status: 'ok',
+    message: `Observation mode changed to ${mode}`,
+    observer: observationManager.getStatus(),
+  });
+});
+
 app.get('/api/agent/settings', (req, res) => {
   res.json({
     app_name: 'AutoTask AI',
-    version: '2.4.0',
+    version: '1.0.3',
     ...privacySettings,
     pause_learning: agentState.pause_learning,
     emergency_stop: agentState.emergency_stop,
@@ -1127,11 +1305,12 @@ app.get('/api/agent/settings', (req, res) => {
 app.put('/api/agent/settings', (req, res) => {
   if (req.body && typeof req.body === 'object') {
     Object.assign(privacySettings, req.body);
+    storage.setSetting('privacy_settings', privacySettings);
   }
   res.json({ status: 'ok', message: 'Settings updated successfully.', settings: privacySettings });
 });
 
-// 6. AI Intelligence Report Generation (Gemini API with Fallback Synthesis)
+// 8. AI Intelligence Report Generation
 app.post('/api/agent/report', async (req, res) => {
   const statsData = req.body || {
     totalTasks: 1284,
@@ -1198,7 +1377,7 @@ Automated desktop sequences have eliminated routine friction across multiple ope
   return res.json({ status: 'ok', report: fallbackReport });
 });
 
-// 7. AI Workflow Planning
+// 9. AI Workflow Planning
 app.post('/api/agent/plan', async (req, res) => {
   const candidate = req.body;
   const client = getGeminiClient();
@@ -1250,8 +1429,8 @@ async function startApp() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`AutoTask AI Server running on http://0.0.0.0:${PORT}`);
+  server.listen(PORT, BIND_HOST, () => {
+    console.log(`AutoTask AI Local Server running on http://${BIND_HOST}:${PORT}`);
   });
 }
 
