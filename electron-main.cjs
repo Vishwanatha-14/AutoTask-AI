@@ -44,13 +44,18 @@ function startBackend() {
     cwd: app.getPath('userData'),
     env: {
       ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
       PORT: String(PORT),
       BIND_HOST: '127.0.0.1',
       AUTOTASK_DATA_DIR: dataDirectory,
       AUTOTASK_DIST_DIR: path.join(__dirname, 'dist'),
     },
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+
+  backendProcess.stderr.on('data', (chunk) => {
+    console.error(`[backend] ${chunk.toString().trimEnd()}`);
   });
 
   backendProcess.on('exit', (code) => {
