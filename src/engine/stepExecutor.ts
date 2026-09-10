@@ -66,6 +66,27 @@ export class StepExecutor {
   ): Promise<SingleAttemptResult> {
     const startTime = Date.now();
 
+    const availability = ActionRegistry.getAvailability(actionName);
+    if (this.driver.name === 'native' && !availability.available) {
+      const durationMs = Date.now() - startTime;
+      return {
+        success: false,
+        driverStatus: availability.status === 'UNSUPPORTED_PLATFORM' ? 'native_api_error' : 'failed',
+        output: null,
+        errorCategory: availability.status === 'UNSUPPORTED_PLATFORM'
+          ? ExecutionErrorCategory.NATIVE_API_ERROR
+          : ExecutionErrorCategory.NON_RETRYABLE_FAILURE,
+        errorMessage: JSON.stringify({
+          action: actionName,
+          implementationStatus: availability.status,
+          platform: process.platform,
+          reason: availability.reason,
+          alternative: availability.alternative,
+        }),
+        durationMs,
+      };
+    }
+
     // 1. Execution Security Guard Check (Immediate Pre-Execution Barrier)
     const securityCheck = this.securityGuard.verifyPreExecution(
       actionName,

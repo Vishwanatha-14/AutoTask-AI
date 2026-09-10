@@ -63,6 +63,13 @@ export function validatePlan(steps: unknown): PlannedStep[] {
     if (!ActionRegistry.has(actionName)) {
       throw new WorkflowPlanError('UNSUPPORTED_REQUEST', `The action '${actionName || `step ${index + 1}`}' is not currently supported.`);
     }
+    if (!ActionRegistry.isPlannerAvailable(actionName)) {
+      const availability = ActionRegistry.getAvailability(actionName);
+      throw new WorkflowPlanError(
+        'UNSUPPORTED_REQUEST',
+        JSON.stringify({ action: actionName, implementationStatus: availability.status, platform: process.platform, reason: availability.reason, alternative: availability.alternative })
+      );
+    }
     const parameters = rawStep?.parameters && typeof rawStep.parameters === 'object' && !Array.isArray(rawStep.parameters)
       ? rawStep.parameters
       : {};

@@ -65,11 +65,15 @@ export class WindowsStateProbe implements IStateProbe {
     if (process.platform !== 'win32') {
       return { found: false };
     }
-    const res = await WindowsAutomationBridge.findElement(
+    const res = await WindowsAutomationBridge.readElement(
       {
         control_name: target.control_name,
         automation_id: target.automation_id,
         control_type: target.control_type,
+        className: target.class_name,
+        processId: target.process_id,
+        processName: target.process_name,
+        executable: target.executable,
         window_title: target.window_title,
       },
       8000
@@ -83,6 +87,7 @@ export class WindowsStateProbe implements IStateProbe {
       automation_id: res.element.automation_id,
       control_type: res.element.control_type,
       is_enabled: res.element.is_enabled,
+      is_focused: (res.element as any).is_focused,
       value: res.element.value,
       class_name: res.element.class_name,
     };

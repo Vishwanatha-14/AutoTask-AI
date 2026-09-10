@@ -6,11 +6,14 @@
 
 export interface ProbeTarget {
   window_title?: string;
-  process_name?: string;
   hwnd?: number;
   automation_id?: string;
   control_name?: string;
   control_type?: string;
+  class_name?: string;
+  process_id?: number;
+  process_name?: string;
+  executable?: string;
   file_path?: string;
   directory?: string;
 }
@@ -33,6 +36,7 @@ export interface ElementProbeResult {
   is_enabled?: boolean;
   value?: string;
   class_name?: string;
+  is_focused?: boolean;
 }
 
 export interface FileProbeResult {
@@ -52,6 +56,11 @@ export interface VerificationInput {
   expectedResult?: string;
   driverOutput: any;
   preFileHash?: string;
+  verification?: {
+    type?: string;
+    expectedValue?: string;
+    parameters?: Record<string, any>;
+  };
 }
 
 export interface IStateProbe {

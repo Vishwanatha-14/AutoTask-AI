@@ -16,6 +16,7 @@ export * from './drivers/nativeDriver';
 export * from './drivers/windows/types';
 export * from './drivers/windows/appAllowlist';
 export * from './drivers/windows/windowsAutomationBridge';
+export * from './drivers/windows/windowsApplicationResolver';
 export * from './triggers';
 export * from './security';
 export * from './observer';

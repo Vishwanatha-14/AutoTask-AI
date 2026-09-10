@@ -25,6 +25,25 @@ export interface ActionVerificationRequirements {
   expectedResultTemplate?: string;
 }
 
+export interface ActionPostcondition {
+  type: string;
+  expectedValue?: string;
+  parameters?: Record<string, any>;
+}
+
+export type ActionImplementationStatus = 'IMPLEMENTED' | 'IMPLEMENTED_WITH_LIMITATIONS' | 'NOT_IMPLEMENTED' | 'UNSUPPORTED_PLATFORM' | 'DISABLED';
+
+export interface ActionCapabilityMetadata {
+  implementationStatus: ActionImplementationStatus;
+  supportedPlatforms: Array<'win32' | 'simulation' | 'all'>;
+  verificationSupported: boolean;
+  autonomousExecutionSafe: boolean;
+  approvalRequired: boolean;
+  plannerAvailable: boolean;
+  limitation?: string;
+  alternative?: string;
+}
+
 export interface ActionSecurityPolicyMetadata {
   isDestructive: boolean;
   isNetworkBound: boolean;
@@ -44,6 +63,7 @@ export interface ActionDefinition {
   parameterSchema: Record<string, ActionParameterFieldSchema>;
   verificationRequirements: ActionVerificationRequirements;
   securityPolicy: ActionSecurityPolicyMetadata;
+  capability?: ActionCapabilityMetadata;
 }
 
 export interface ParameterValidationResult {
@@ -53,6 +73,42 @@ export interface ParameterValidationResult {
 
 export class ActionRegistry {
   private static actions: Map<string, ActionDefinition> = new Map();
+
+  private static readonly CAPABILITY_OVERRIDES: Record<string, Partial<ActionCapabilityMetadata>> = {
+    open_application: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', limitation: 'Requires trusted Windows application metadata and a visible window.', alternative: 'Use simulation mode for non-Windows testing.' },
+    launch_application: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', limitation: 'Alias of open_application; requires trusted Windows application metadata.', alternative: 'Use open_application.' },
+    focus_window: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    navigate_browser: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', limitation: 'Supports validated HTTP(S) navigation through a resolved browser.', alternative: 'Use a browser-specific workflow with a visible title/address-bar postcondition.' },
+    click_button: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', limitation: 'Semantic UIA is primary; coordinate fallback requires explicit approval.', alternative: 'Use click_element with stable UIA properties.' },
+    click_element: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', limitation: 'Semantic UIA is primary; coordinate fallback requires explicit approval.', alternative: 'Use AutomationId, name, control type, or class name.' },
+    fill_input: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', limitation: 'Requires a writable UIA ValuePattern target.', alternative: 'Use type_text with a semantic editable target.' },
+    type_text: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    focus_element: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    read_ui_state: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    select_element: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    press_key: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', supportedPlatforms: ['win32'], limitation: 'Uses bounded SendKeys only after semantic focus.' },
+    scroll: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', supportedPlatforms: ['win32'], limitation: 'Requires UIA ScrollPattern.' },
+    wait_for_element: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    wait_for_window: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    close_application: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    close_window: { implementationStatus: 'IMPLEMENTED', supportedPlatforms: ['win32'] },
+    save_document: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', supportedPlatforms: ['win32'], limitation: 'Sends Ctrl+S to the focused window.' },
+    read_receipt_directory: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', supportedPlatforms: ['win32'], limitation: 'Reads only paths permitted by filesystem policy.' },
+    delete_file: { implementationStatus: 'IMPLEMENTED_WITH_LIMITATIONS', supportedPlatforms: ['win32'], autonomousExecutionSafe: false, approvalRequired: true, limitation: 'Destructive filesystem action requires confirmation and sandbox approval.' },
+    download_file: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use a validated browser workflow.' },
+    file_upload: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use a browser UI workflow with semantic controls.' },
+    read_cell: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use a spreadsheet UI workflow.' },
+    edit_cell: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use a spreadsheet UI workflow.' },
+    append_spreadsheet_row: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use a spreadsheet UI workflow.' },
+    scan_inbox_attachments: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use Outlook UI automation.' },
+    extract_table_data: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use semantic document UI automation.' },
+    categorize_items_gemini: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'No native classification adapter is configured.' },
+    post_slack_webhook: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use an explicitly configured network adapter.' },
+    submit_and_verify: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Use click_element and a separate postcondition.' },
+    execute_batch_action: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false, alternative: 'Execute registered steps through ExecutionPipeline.' },
+    capture_active_page_profiles: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false },
+    sanitize_and_store: { implementationStatus: 'NOT_IMPLEMENTED', plannerAvailable: false, verificationSupported: false },
+  };
 
   static {
     // 1. open_application
@@ -80,6 +136,7 @@ export class ActionRegistry {
         requiresFilesystemSandbox: true,
       },
     });
+    ActionRegistry.register({ ...ActionRegistry.get('open_application')!, name: 'launch_application' });
 
     // 2. focus_window
     ActionRegistry.register({
@@ -142,6 +199,10 @@ export class ActionRegistry {
         target_name: { name: 'target_name', type: 'string', required: false, description: 'Accessible name of element' },
         automation_id: { name: 'automation_id', type: 'string', required: false, description: 'UI Automation ID' },
         control_type: { name: 'control_type', type: 'string', required: false, description: 'UIA ControlType (e.g. Button)' },
+        class_name: { name: 'class_name', type: 'string', required: false, description: 'Stable UIA class name' },
+        process_id: { name: 'process_id', type: 'number', required: false, description: 'Owning process ID' },
+        process_name: { name: 'process_name', type: 'string', required: false, description: 'Owning process name' },
+        allow_coordinate_fallback: { name: 'allow_coordinate_fallback', type: 'boolean', required: false, description: 'Explicitly approve coordinate fallback' },
         x: { name: 'x', type: 'number', required: false, description: 'Fallback X coordinate' },
         y: { name: 'y', type: 'number', required: false, description: 'Fallback Y coordinate' },
       },
@@ -192,7 +253,11 @@ export class ActionRegistry {
       requiresConfirmation: false,
       parameterSchema: {
         text: { name: 'text', type: 'string', required: true },
+        automation_id: { name: 'automation_id', type: 'string', required: false },
+        control_name: { name: 'control_name', type: 'string', required: false },
         control_type: { name: 'control_type', type: 'string', required: false },
+        class_name: { name: 'class_name', type: 'string', required: false },
+        process_name: { name: 'process_name', type: 'string', required: false },
         window_title: { name: 'window_title', type: 'string', required: false },
         clear_existing: { name: 'clear_existing', type: 'boolean', required: false },
       },
@@ -205,6 +270,78 @@ export class ActionRegistry {
         isNetworkBound: false,
         requiresElevation: false,
       },
+    });
+
+    ActionRegistry.register({
+      name: 'focus_element', category: 'system', description: 'Focus one uniquely identified UI Automation element',
+      isRetryableByDefault: true, defaultTimeoutSec: 10, riskLevel: ActionRiskLevel.LOW, requiresConfirmation: false,
+      parameterSchema: {
+        automation_id: { name: 'automation_id', type: 'string', required: false }, control_name: { name: 'control_name', type: 'string', required: false },
+        control_type: { name: 'control_type', type: 'string', required: false }, class_name: { name: 'class_name', type: 'string', required: false },
+        process_id: { name: 'process_id', type: 'number', required: false }, process_name: { name: 'process_name', type: 'string', required: false },
+        executable: { name: 'executable', type: 'string', required: false }, window_title: { name: 'window_title', type: 'string', required: false },
+      },
+      verificationRequirements: { defaultVerificationType: 'element_focused', expectedResultTemplate: 'Semantic UI element received focus' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
+    });
+
+    ActionRegistry.register({
+      name: 'select_element', category: 'system', description: 'Select one uniquely identified UI Automation item',
+      isRetryableByDefault: true, defaultTimeoutSec: 10, riskLevel: ActionRiskLevel.LOW, requiresConfirmation: false,
+      parameterSchema: {
+        automation_id: { name: 'automation_id', type: 'string', required: false }, control_name: { name: 'control_name', type: 'string', required: false },
+        control_type: { name: 'control_type', type: 'string', required: false }, class_name: { name: 'class_name', type: 'string', required: false },
+        process_name: { name: 'process_name', type: 'string', required: false }, window_title: { name: 'window_title', type: 'string', required: false },
+      },
+      verificationRequirements: { defaultVerificationType: 'element_selected', expectedResultTemplate: 'Semantic UI item was selected' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
+    });
+
+    ActionRegistry.register({
+      name: 'press_key', category: 'system', description: 'Press a bounded key sequence against a focused semantic element',
+      isRetryableByDefault: false, defaultTimeoutSec: 10, riskLevel: ActionRiskLevel.LOW, requiresConfirmation: false,
+      parameterSchema: {
+        key: { name: 'key', type: 'string', required: true }, automation_id: { name: 'automation_id', type: 'string', required: false },
+        control_name: { name: 'control_name', type: 'string', required: false }, control_type: { name: 'control_type', type: 'string', required: false },
+        process_name: { name: 'process_name', type: 'string', required: false }, window_title: { name: 'window_title', type: 'string', required: false },
+      },
+      verificationRequirements: { defaultVerificationType: 'schema_validation', expectedResultTemplate: 'Key sequence was sent to the focused element' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
+    });
+
+    ActionRegistry.register({
+      name: 'scroll', category: 'system', description: 'Scroll a semantic UI Automation scrollable element',
+      isRetryableByDefault: true, defaultTimeoutSec: 10, riskLevel: ActionRiskLevel.LOW, requiresConfirmation: false,
+      parameterSchema: {
+        direction: { name: 'direction', type: 'string', required: true }, automation_id: { name: 'automation_id', type: 'string', required: false },
+        control_name: { name: 'control_name', type: 'string', required: false }, control_type: { name: 'control_type', type: 'string', required: false },
+        process_name: { name: 'process_name', type: 'string', required: false }, window_title: { name: 'window_title', type: 'string', required: false },
+      },
+      verificationRequirements: { defaultVerificationType: 'schema_validation', expectedResultTemplate: 'Scroll pattern operation completed' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
+    });
+
+    ActionRegistry.register({
+      name: 'wait_for_element', category: 'system', description: 'Wait for one uniquely identified UI Automation element',
+      isRetryableByDefault: false, defaultTimeoutSec: 10, riskLevel: ActionRiskLevel.LOW, requiresConfirmation: false,
+      parameterSchema: {
+        automation_id: { name: 'automation_id', type: 'string', required: false }, control_name: { name: 'control_name', type: 'string', required: false },
+        control_type: { name: 'control_type', type: 'string', required: false }, class_name: { name: 'class_name', type: 'string', required: false },
+        process_name: { name: 'process_name', type: 'string', required: false }, window_title: { name: 'window_title', type: 'string', required: false },
+      },
+      verificationRequirements: { defaultVerificationType: 'ui_state_present', expectedResultTemplate: 'Semantic UI element appeared uniquely' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
+    });
+
+    ActionRegistry.register({
+      name: 'wait_for_window', category: 'system', description: 'Wait for a window identified by process, title, class, or handle',
+      isRetryableByDefault: false, defaultTimeoutSec: 10, riskLevel: ActionRiskLevel.LOW, requiresConfirmation: false,
+      parameterSchema: {
+        process_name: { name: 'process_name', type: 'string', required: false }, window_title: { name: 'window_title', type: 'string', required: false },
+        hwnd: { name: 'hwnd', type: 'number', required: false },
+      },
+      verificationRequirements: { defaultVerificationType: 'window_present', expectedResultTemplate: 'Target window appeared' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
     });
 
     // 5. read_ui_state
@@ -220,6 +357,10 @@ export class ActionRegistry {
         automation_id: { name: 'automation_id', type: 'string', required: false, description: 'UI Automation ID' },
         control_name: { name: 'control_name', type: 'string', required: false, description: 'Accessible control name' },
         window_title: { name: 'window_title', type: 'string', required: false, description: 'Window title' },
+        control_type: { name: 'control_type', type: 'string', required: false, description: 'UIA ControlType' },
+        class_name: { name: 'class_name', type: 'string', required: false, description: 'Stable UIA class name' },
+        process_id: { name: 'process_id', type: 'number', required: false, description: 'Owning process ID' },
+        process_name: { name: 'process_name', type: 'string', required: false, description: 'Owning process name' },
       },
       verificationRequirements: {
         defaultVerificationType: 'ui_state_present',
@@ -256,6 +397,19 @@ export class ActionRegistry {
         isNetworkBound: false,
         requiresElevation: false,
       },
+    });
+
+    ActionRegistry.register({
+      name: 'close_window', category: 'system', description: 'Safely close a target desktop window',
+      isRetryableByDefault: true, defaultTimeoutSec: 10, riskLevel: ActionRiskLevel.LOW, requiresConfirmation: false,
+      parameterSchema: {
+        process_name: { name: 'process_name', type: 'string', required: false },
+        window_title: { name: 'window_title', type: 'string', required: false },
+        hwnd: { name: 'hwnd', type: 'number', required: false },
+        force: { name: 'force', type: 'boolean', required: false },
+      },
+      verificationRequirements: { defaultVerificationType: 'window_closed', expectedResultTemplate: 'Window closed gracefully' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
     });
 
     ActionRegistry.register({
@@ -629,6 +783,17 @@ export class ActionRegistry {
   }
 
   public static register(def: ActionDefinition): void {
+    const override = ActionRegistry.CAPABILITY_OVERRIDES[def.name] || {};
+    const capability: ActionCapabilityMetadata = {
+      implementationStatus: 'NOT_IMPLEMENTED',
+      supportedPlatforms: ['win32'],
+      verificationSupported: true,
+      autonomousExecutionSafe: !(def.securityPolicy?.isDestructive || def.requiresConfirmation),
+      approvalRequired: def.requiresConfirmation || Boolean(def.securityPolicy?.isDestructive),
+      plannerAvailable: false,
+      ...override,
+    };
+    capability.plannerAvailable = override.plannerAvailable ?? (capability.implementationStatus !== 'NOT_IMPLEMENTED' && capability.implementationStatus !== 'DISABLED');
     ActionRegistry.actions.set(def.name, {
       ...def,
       riskLevel: def.riskLevel || ActionRiskLevel.LOW,
@@ -636,6 +801,7 @@ export class ActionRegistry {
       parameterSchema: def.parameterSchema || {},
       verificationRequirements: def.verificationRequirements || { defaultVerificationType: 'schema_validation' },
       securityPolicy: def.securityPolicy || { isDestructive: false, isNetworkBound: false, requiresElevation: false },
+      capability,
     });
   }
 
@@ -649,6 +815,37 @@ export class ActionRegistry {
 
   public static listActionNames(): string[] {
     return Array.from(ActionRegistry.actions.keys());
+  }
+
+  public static getCapability(actionName: string): ActionCapabilityMetadata | undefined {
+    return ActionRegistry.get(actionName)?.capability;
+  }
+
+  public static listCapabilities(): ActionDefinition[] {
+    return Array.from(ActionRegistry.actions.values());
+  }
+
+  public static isPlannerAvailable(actionName: string): boolean {
+    return ActionRegistry.getCapability(actionName)?.plannerAvailable === true;
+  }
+
+  public static getAvailability(actionName: string, platform: NodeJS.Platform = process.platform): {
+    available: boolean;
+    status: ActionImplementationStatus | 'UNKNOWN_ACTION';
+    reason: string;
+    alternative?: string;
+  } {
+    const definition = ActionRegistry.get(actionName);
+    if (!definition) return { available: false, status: 'UNKNOWN_ACTION', reason: `Action '${actionName}' is not registered.` };
+    const capability = definition.capability;
+    if (!capability) return { available: false, status: 'DISABLED', reason: `Action '${actionName}' has no capability metadata.` };
+    if (capability.implementationStatus === 'NOT_IMPLEMENTED' || capability.implementationStatus === 'DISABLED') {
+      return { available: false, status: capability.implementationStatus, reason: capability.limitation || `Action '${actionName}' has no genuine implementation.`, alternative: capability.alternative };
+    }
+    if (!capability.supportedPlatforms.includes('all') && !capability.supportedPlatforms.includes(platform as 'win32' | 'simulation')) {
+      return { available: false, status: 'UNSUPPORTED_PLATFORM', reason: `Action '${actionName}' is not supported on platform '${platform}'.`, alternative: capability.alternative };
+    }
+    return { available: true, status: capability.implementationStatus, reason: capability.limitation || 'Action implementation is available.' };
   }
 
   public static isActionRetryable(actionName: string): boolean {

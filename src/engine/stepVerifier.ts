@@ -9,19 +9,27 @@ import { ActionRegistry } from './actionRegistry';
 import { IStateProbe, VerificationInput } from './verification/types';
 
 export interface VerificationResult {
-  status: 'passed' | 'failed' | 'skipped';
+  status: 'passed' | 'failed' | 'skipped' | 'executed_unverified';
   details?: string;
+  diagnostics?: {
+    action_attempted: string;
+    verification_attempted: string;
+    verification_result: string;
+    recovery_attempted: string[];
+    final_result: string;
+  };
 }
 
 export class StepVerifier {
   public static async verify(input: VerificationInput, probe?: IStateProbe): Promise<VerificationResult> {
-    const verificationType =
-      input.verificationType || ActionRegistry.getDefaultVerificationType(input.actionName);
+    const verificationType = input.verification?.type || input.verificationType || ActionRegistry.getDefaultVerificationType(input.actionName);
+    const expectedResult = input.verification?.expectedValue || input.expectedResult;
 
-    if (!verificationType && !input.expectedResult) {
+    if (!verificationType && !expectedResult) {
       return {
-        status: 'skipped',
-        details: 'No explicit verification criteria defined for this step.',
+        status: 'executed_unverified',
+        details: 'Action executed, but no meaningful postcondition was defined.',
+        diagnostics: StepVerifier.diagnostics(input.actionName, 'none', 'not_attempted', 'EXECUTED_UNVERIFIED'),
       };
     }
 
@@ -34,29 +42,43 @@ export class StepVerifier {
 
     switch (type) {
       case 'window_present':
+      case 'window_exists':
+      case 'application_launched':
         return StepVerifier.verifyWindow(input, probe, false);
       case 'window_focused':
         return StepVerifier.verifyWindow(input, probe, true);
       case 'window_closed':
         return StepVerifier.verifyWindowClosed(input, probe);
       case 'dom_element_presence':
+      case 'element_exists':
       case 'element_invoked':
         return StepVerifier.verifyElement(input, probe, { requireEnabled: type === 'element_invoked' });
+      case 'element_focused':
+        return StepVerifier.verifyElementFocused(input, probe);
       case 'modal_visibility':
         return StepVerifier.verifyElement(input, probe, { requireEnabled: false });
       case 'toast_notification':
       case 'toast_visible':
         return StepVerifier.verifyToast(input, probe);
       case 'status_text_match':
+      case 'element_contains_text':
         return StepVerifier.verifyStatusText(input, probe);
+      case 'url_or_title_contains':
+        return StepVerifier.verifyTitleContains(input, probe);
       case 'input_value_equals':
+      case 'element_value_equals':
         return StepVerifier.verifyInputValue(input, probe);
       case 'ui_state_present':
         return StepVerifier.verifyUiStatePresent(input, probe);
       case 'file_exists':
         return StepVerifier.verifyFileExists(input, probe);
       case 'file_deleted':
+      case 'file_not_exists':
         return StepVerifier.verifyFileDeleted(input, probe);
+      case 'process_running':
+        return StepVerifier.verifyProcess(input, probe, true);
+      case 'process_not_running':
+        return StepVerifier.verifyProcess(input, probe, false);
       case 'file_hash_changed':
         return StepVerifier.verifyFileHashChanged(input, probe);
       case 'directory_listing':
@@ -82,7 +104,7 @@ export class StepVerifier {
   }
 
   private static windowTarget(input: VerificationInput) {
-    const p = input.parameters || {};
+    const p = { ...(input.parameters || {}), ...(input.verification?.parameters || {}) };
     return {
       window_title: p.window_title || (p.application ? undefined : input.targetElement),
       process_name: p.process_name || (typeof p.application === 'string' ? String(p.application).replace(/\.exe$/i, '') : undefined),
@@ -91,13 +113,26 @@ export class StepVerifier {
   }
 
   private static elementTarget(input: VerificationInput) {
-    const p = input.parameters || {};
-    const expected = input.expectedResult;
+    const p = { ...(input.parameters || {}), ...(input.verification?.parameters || {}) };
+    const expected = input.verification?.expectedValue || input.expectedResult;
     return {
       automation_id: p.automation_id,
       control_name: p.target_name || p.control_name || expected || input.targetElement,
       control_type: p.control_type,
+      class_name: p.class_name,
+      process_name: p.process_name,
+      process_id: p.process_id,
       window_title: p.window_title,
+    };
+  }
+
+  private static diagnostics(action: string, verification: string, result: string, finalResult: string, recovery: string[] = []) {
+    return {
+      action_attempted: action,
+      verification_attempted: verification,
+      verification_result: result,
+      recovery_attempted: recovery,
+      final_result: finalResult,
     };
   }
 
@@ -107,18 +142,19 @@ export class StepVerifier {
     requireForeground: boolean
   ): Promise<VerificationResult> {
     if (!probe) {
-      return { status: 'failed', details: 'Window verification failed: no state probe available.' };
+      return { status: 'failed', details: 'Window verification failed: no state probe available.', diagnostics: StepVerifier.diagnostics(input.actionName, 'window_exists', 'probe_unavailable', 'FAILED') };
     }
     const probed = await probe.probeWindow(StepVerifier.windowTarget(input));
     if (!probed.found) {
-      return { status: 'failed', details: 'Window verification failed: target window was not found.' };
+      return { status: 'failed', details: 'Window verification failed: target window was not found.', diagnostics: StepVerifier.diagnostics(input.actionName, 'window_exists', 'not_found', 'FAILED') };
     }
     if (requireForeground && probed.is_foreground === false) {
-      return { status: 'failed', details: 'Window verification failed: window exists but is not foreground.' };
+      return { status: 'failed', details: 'Window verification failed: window exists but is not foreground.', diagnostics: StepVerifier.diagnostics(input.actionName, 'window_focused', 'not_focused', 'FAILED') };
     }
     return {
       status: 'passed',
       details: `Window present${requireForeground ? ' and focused' : ''} (hwnd=${probed.hwnd ?? 'n/a'}).`,
+      diagnostics: StepVerifier.diagnostics(input.actionName, requireForeground ? 'window_focused' : 'window_exists', 'passed', 'VERIFIED'),
     };
   }
 
@@ -144,10 +180,16 @@ export class StepVerifier {
     const mechanism = input.driverOutput?.mechanism;
     const coordinateOnly = mechanism === 'COORDINATE_FALLBACK_CLICK';
     if (coordinateOnly) {
-      if (input.parameters?.x === undefined || input.parameters?.y === undefined) {
-        return { status: 'failed', details: 'Coordinate click is not allowed unless the step provided x and y.' };
+      const target = StepVerifier.elementTarget(input);
+      const hasSemanticTarget = Boolean(target.automation_id || target.control_name || target.control_type || target.class_name || target.process_name || target.process_id);
+      if (!hasSemanticTarget) {
+        return { status: 'executed_unverified', details: 'Coordinate click executed, but no independent semantic postcondition was available.', diagnostics: StepVerifier.diagnostics(input.actionName, 'element_exists', 'not_available', 'EXECUTED_UNVERIFIED') };
       }
-      return { status: 'passed', details: 'Coordinate click dispatched with explicit step coordinates.' };
+      if (!probe) return { status: 'failed', details: 'Coordinate click verification failed: no state probe available.' };
+      const probed = await probe.probeElement(target);
+      return probed.found
+        ? { status: 'passed', details: 'Coordinate click independently verified by semantic element presence.', diagnostics: StepVerifier.diagnostics(input.actionName, 'element_exists', 'passed', 'VERIFIED') }
+        : { status: 'failed', details: 'Coordinate click executed, but its semantic postcondition was not found.', diagnostics: StepVerifier.diagnostics(input.actionName, 'element_exists', 'not_found', 'FAILED') };
     }
     if (!probe) {
       return { status: 'failed', details: 'Element verification failed: no state probe available.' };
@@ -159,7 +201,15 @@ export class StepVerifier {
     if (opts.requireEnabled && probed.is_enabled === false) {
       return { status: 'failed', details: 'Element verification failed: target control is disabled.' };
     }
-    return { status: 'passed', details: `Element present (${probed.name || probed.automation_id}).` };
+    return { status: 'passed', details: `Element present (${probed.name || probed.automation_id}).`, diagnostics: StepVerifier.diagnostics(input.actionName, 'element_exists', 'passed', 'VERIFIED') };
+  }
+
+  private static async verifyElementFocused(input: VerificationInput, probe: IStateProbe | undefined): Promise<VerificationResult> {
+    if (!probe) return { status: 'failed', details: 'Element focus verification failed: no state probe available.' };
+    const probed = await probe.probeElement(StepVerifier.elementTarget(input));
+    if (!probed.found) return { status: 'failed', details: 'Element focus verification failed: element was not found.' };
+    if (probed.is_focused !== true) return { status: 'failed', details: 'Element focus verification failed: focus was not independently confirmed.' };
+    return { status: 'passed', details: 'Element exists and focus was confirmed by the state probe.', diagnostics: StepVerifier.diagnostics(input.actionName, 'element_focused', 'passed', 'VERIFIED') };
   }
 
   private static async verifyToast(
@@ -169,7 +219,7 @@ export class StepVerifier {
     if (!probe) {
       return { status: 'failed', details: 'Toast verification failed: no state probe available.' };
     }
-    const expected = input.expectedResult || input.parameters?.toast_name || 'success';
+    const expected = input.verification?.expectedValue || input.expectedResult || input.parameters?.toast_name || 'success';
     const probed = await probe.probeElement({
       control_name: expected,
       window_title: input.parameters?.window_title,
@@ -187,18 +237,29 @@ export class StepVerifier {
     if (!probe) {
       return { status: 'failed', details: 'Status text verification failed: no state probe available.' };
     }
-    if (!input.expectedResult) {
+    const expected = input.verification?.expectedValue || input.expectedResult;
+    if (!expected) {
       return { status: 'failed', details: 'Status text verification failed: expected_result is required.' };
     }
     const probed = await probe.probeElement(StepVerifier.elementTarget(input));
     const haystack = `${probed.name || ''} ${probed.value || ''}`.toLowerCase();
-    if (!probed.found || !haystack.includes(input.expectedResult.toLowerCase())) {
+    if (!probed.found || !haystack.includes(expected.toLowerCase())) {
       return {
         status: 'failed',
-        details: `Status text verification failed: did not find '${input.expectedResult}'.`,
+        details: `Status text verification failed: did not find '${expected}'.`,
       };
     }
-    return { status: 'passed', details: `Status text matched '${input.expectedResult}'.` };
+    return { status: 'passed', details: `Status text matched '${expected}'.`, diagnostics: StepVerifier.diagnostics(input.actionName, 'element_contains_text', 'passed', 'VERIFIED') };
+  }
+
+  private static async verifyTitleContains(input: VerificationInput, probe: IStateProbe | undefined): Promise<VerificationResult> {
+    const expected = input.verification?.expectedValue || input.expectedResult;
+    if (!expected || !probe) return { status: 'failed', details: 'Title verification failed: expected value or probe is missing.' };
+    const observed = await probe.probeWindow(StepVerifier.windowTarget(input));
+    if (!observed.found || !String(observed.title || '').toLowerCase().includes(expected.toLowerCase())) {
+      return { status: 'failed', details: `Window title verification failed: '${expected}' was not found.` };
+    }
+    return { status: 'passed', details: `Window title contains '${expected}'.`, diagnostics: StepVerifier.diagnostics(input.actionName, 'url_or_title_contains', 'passed', 'VERIFIED') };
   }
 
   private static async verifyInputValue(
@@ -213,7 +274,7 @@ export class StepVerifier {
         ? String(input.parameters.text)
         : input.parameters?.value !== undefined
         ? String(input.parameters.value)
-        : input.expectedResult;
+        : input.verification?.expectedValue || input.expectedResult;
     if (expected === undefined) {
       return { status: 'failed', details: 'Input value verification failed: no expected text provided.' };
     }
@@ -227,7 +288,7 @@ export class StepVerifier {
         details: `Input value verification failed: expected '${expected}', found '${probed.value ?? ''}'.`,
       };
     }
-    return { status: 'passed', details: 'Input value matches expected text.' };
+    return { status: 'passed', details: 'Input value matches expected text.', diagnostics: StepVerifier.diagnostics(input.actionName, 'element_value_equals', 'passed', 'VERIFIED') };
   }
 
   private static async verifyUiStatePresent(
@@ -284,10 +345,26 @@ export class StepVerifier {
     if (probed.denied) {
       return { status: 'failed', details: 'File existence verification failed: path is outside the filesystem sandbox.' };
     }
-    if (!probed.exists || (probed.size_bytes !== undefined && probed.size_bytes <= 0)) {
-      return { status: 'failed', details: `File existence verification failed: '${filePath}' missing or empty.` };
+    if (!probed.exists) {
+      return { status: 'failed', details: `File existence verification failed: '${filePath}' is missing.` };
     }
     return { status: 'passed', details: `File exists (${probed.size_bytes} bytes).` };
+  }
+
+  private static async verifyProcess(input: VerificationInput, probe: IStateProbe | undefined, shouldExist: boolean): Promise<VerificationResult> {
+    if (!probe) return { status: 'failed', details: 'Process verification failed: no state probe available.' };
+    const processName = input.parameters?.process_name || input.verification?.parameters?.process_name || input.targetElement;
+    let observed = await probe.probeWindow({ process_name: processName });
+    let matches = observed.found;
+    for (let attempt = 0; attempt < 10 && matches !== shouldExist; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      observed = await probe.probeWindow({ process_name: processName });
+      matches = observed.found;
+    }
+    if (matches !== shouldExist) {
+      return { status: 'failed', details: `Process verification failed: process '${processName}' is ${matches ? 'running' : 'not running'}, expected ${shouldExist ? 'running' : 'not running'}.` };
+    }
+    return { status: 'passed', details: `Process '${processName}' is ${shouldExist ? 'running' : 'not running'}.`, diagnostics: StepVerifier.diagnostics(input.actionName, shouldExist ? 'process_running' : 'process_not_running', 'passed', 'VERIFIED') };
   }
 
   private static async verifyFileDeleted(
@@ -419,8 +496,14 @@ export class StepVerifier {
       'open_application',
       'launch_application',
       'focus_window',
+      'wait_for_window',
       'click_button',
       'click_element',
+      'focus_element',
+      'select_element',
+      'press_key',
+      'scroll',
+      'wait_for_element',
       'fill_input',
       'type_text',
       'read_ui_state',
@@ -437,6 +520,8 @@ export class StepVerifier {
       if (input.actionName === 'open_application' || input.actionName === 'launch_application' || input.actionName === 'focus_window') {
         return StepVerifier.verifyWindow(input, probe, input.actionName === 'focus_window');
       }
+      if (input.actionName === 'wait_for_window') return StepVerifier.verifyWindow(input, probe, false);
+      if (input.actionName === 'focus_element') return StepVerifier.verifyElementFocused(input, probe);
       if (input.actionName === 'read_ui_state') {
         return StepVerifier.verifyUiStatePresent(input, probe);
       }

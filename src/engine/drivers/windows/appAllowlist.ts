@@ -80,6 +80,11 @@ export class AppAllowlist {
   // Dangerous shell metacharacters for command injection defense
   private static readonly DANGEROUS_CHARS = /[;&|`$><!%^()]/;
 
+  public static isForbiddenExecutable(executable: string): boolean {
+    const baseName = executable.split(/[/\\]/).pop()?.toLowerCase() || '';
+    return this.FORBIDDEN_EXECUTABLES.has(baseName);
+  }
+
   /**
    * Verifies if an application is permitted to launch
    */
@@ -92,7 +97,7 @@ export class AppAllowlist {
     // Extract base filename (e.g. "C:\Program Files\Notepad\notepad.exe" -> "notepad.exe")
     const baseName = trimmed.split(/[/\\]/).pop()?.toLowerCase() || '';
 
-    if (this.FORBIDDEN_EXECUTABLES.has(baseName)) {
+    if (this.isForbiddenExecutable(baseName)) {
       return false;
     }
 
@@ -101,7 +106,7 @@ export class AppAllowlist {
     // Human-readable application names are resolved later from trusted Windows
     // application sources. Raw paths and shell-like names are never accepted.
     if (trimmed.includes('/') || trimmed.includes('\\')) return false;
-    if (!/^[a-z0-9][a-z0-9 ._-]{0,80}$/i.test(trimmed)) return false;
+    if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,80}$/u.test(trimmed)) return false;
     if (this.FORBIDDEN_EXECUTABLES.has(trimmed.toLowerCase())) return false;
     return true;
   }

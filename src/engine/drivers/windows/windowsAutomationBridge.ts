@@ -9,9 +9,10 @@
  */
 
 import { execFile } from 'child_process';
-import { AppAllowlist } from './appAllowlist';
+import { windowsApplicationResolver } from './windowsApplicationResolver';
 import {
   WindowsAutomationTarget,
+  WindowsElementDescriptor,
   WindowsNativeResult,
   WindowsWindowDetails,
   WindowsElementDetails,
@@ -96,19 +97,23 @@ export class WindowsAutomationBridge {
       };
     }
 
-    if (!AppAllowlist.isAllowed(appName)) {
+    const resolution = windowsApplicationResolver.resolve(appName);
+    if (!resolution.success) {
       return {
-        status: 'security_blocked',
+        status: 'target_not_found',
         output: null,
-        error: `Security Policy: Launching application '${appName}' is prohibited. Only approved office, browser, and productivity tools are allowed.`,
-        details: 'APPLICATION_NOT_ALLOWED',
+        error: resolution.error || `Application '${appName}' could not be resolved.`,
+        details: JSON.stringify(resolution.diagnostics),
       };
     }
 
-    const sanitizedArgs = AppAllowlist.sanitizeArguments(args);
+    const sanitizedArgs = args.filter((item): item is string => typeof item === 'string')
+      .map((item) => item.replace(/[\r\n\0]/g, '').trim())
+      .filter((item) => item.length > 0 && !/[;&|`$><!%^()]/.test(item));
     const argsJson = JSON.stringify(sanitizedArgs);
-    const appConfig = AppAllowlist.getConfig(appName);
-    const exeName = appConfig?.executable || appName;
+    const resolvedPathJson = JSON.stringify(resolution.executablePath || '');
+    const appUserModelIdJson = JSON.stringify(resolution.appUserModelId || '');
+    const launchTypeJson = JSON.stringify(resolution.launchType);
 
     const script = `
 $ErrorActionPreference = 'Stop'
@@ -122,52 +127,16 @@ Add-Type @"
   }
 "@
 
-$appName = '${exeName.replace(/'/g, "''")}'
+$launchType = ConvertFrom-Json '${launchTypeJson.replace(/'/g, "''")}'
+$launchPath = ConvertFrom-Json '${resolvedPathJson.replace(/'/g, "''")}'
+$appUserModelId = ConvertFrom-Json '${appUserModelIdJson.replace(/'/g, "''")}'
 $argsList = ConvertFrom-Json '${argsJson.replace(/'/g, "''")}'
 
-# Resolve only trusted application sources: PATH, matching known install
-# locations, and exact Start Menu shortcuts. Never choose the first available
-# executable: a failed lookup must remain a failed lookup.
-$candidatePaths = @(
-  [PSCustomObject]@{ names = @('steam'); path = "$env:ProgramFiles\\Steam\\steam.exe" },
-  [PSCustomObject]@{ names = @('steam'); path = "\${env:ProgramFiles(x86)}\\Steam\\steam.exe" },
-  [PSCustomObject]@{ names = @('brave'); path = "$env:LocalAppData\\Programs\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" },
-  [PSCustomObject]@{ names = @('chrome', 'google chrome'); path = "$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe" },
-  [PSCustomObject]@{ names = @('firefox', 'mozilla firefox'); path = "$env:ProgramFiles\\Mozilla Firefox\\firefox.exe" },
-  [PSCustomObject]@{ names = @('microsoft edge', 'edge'); path = "$env:ProgramFiles\\Microsoft\\Edge\\Application\\msedge.exe" }
-)
-$resolved = Get-Command $appName -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
-if ($null -eq $resolved) {
-  $candidate = $candidatePaths |
-    Where-Object { $_.names -contains $appName.ToLowerInvariant() -and (Test-Path $_.path) } |
-    Select-Object -First 1
-  if ($null -ne $candidate) { $resolved = $candidate.path }
+if ($launchType -eq 'appx') {
+  $launchPath = 'explorer.exe'
+  $argsList = @("shell:AppsFolder\\$appUserModelId")
 }
-
-if ($null -eq $resolved) {
-  $shortcutRoots = @(
-    "$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs",
-    "$env:AppData\\Microsoft\\Windows\\Start Menu\\Programs"
-  )
-  $shell = New-Object -ComObject WScript.Shell
-  $matches = @()
-  foreach ($shortcut in @(Get-ChildItem -Path $shortcutRoots -Filter '*.lnk' -File -Recurse -ErrorAction SilentlyContinue)) {
-    $link = $shell.CreateShortcut($shortcut.FullName)
-    $target = $link.TargetPath
-    $targetName = [System.IO.Path]::GetFileNameWithoutExtension($target)
-    if (($shortcut.BaseName -ieq $appName -or $targetName -ieq $appName) -and $target -and (Test-Path $target) -and [System.IO.Path]::GetExtension($target) -ieq '.exe') {
-      $matches += $target
-    }
-  }
-  $matches = @($matches | Select-Object -Unique)
-  if ($matches.Count -gt 1) { throw "Multiple installed applications match '$appName'. Please choose one." }
-  if ($matches.Count -eq 1) { $resolved = $matches[0] }
-}
-
-if ($null -eq $resolved) {
-  throw "Application '$appName' was not found. Install it or add its executable to PATH."
-}
-$launchPath = if ($resolved -is [string]) { $resolved } else { $resolved.Source }
+if (-not $launchPath) { throw "Resolved application '${appName.replace(/'/g, "''")}' has no launch target." }
 $processName = [System.IO.Path]::GetFileNameWithoutExtension($launchPath)
 
 if ($argsList -and $argsList.Count -gt 0) {
@@ -399,6 +368,7 @@ $null = [Win32Focus]::GetWindowRect($foundHwnd, [ref]$rect)
     const windowTitle = (target.window_title || '').replace(/'/g, "''");
     const fallbackX = target.x ?? -1;
     const fallbackY = target.y ?? -1;
+    const allowCoordinateFallback = target.allow_coordinate_fallback === true;
 
     const script = `
 $ErrorActionPreference = 'Stop'
@@ -423,6 +393,7 @@ $ctrlType = '${controlType}'
 $winTitle = '${windowTitle}'
 $fallbackX = ${fallbackX}
 $fallbackY = ${fallbackY}
+$allowCoordinateFallback = ${allowCoordinateFallback ? '$true' : '$false'}
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 
@@ -509,7 +480,7 @@ if ($targetElement -ne $null) {
 }
 
 # Step 3: Fallback to explicit coordinates if UIAutomation element not matched
-if ($fallbackX -ge 0 -and $fallbackY -ge 0) {
+if ($allowCoordinateFallback -and $fallbackX -ge 0 -and $fallbackY -ge 0) {
   [Win32Input]::SetCursorPos($fallbackX, $fallbackY)
   Start-Sleep -Milliseconds 50
   [Win32Input]::mouse_event(0x0002, 0, 0, 0, 0) # LEFTDOWN
@@ -825,9 +796,202 @@ if ($targetElement -ne $null) {
     try { const { stdout } = await this.executePowerShellScript(script, timeoutMs); const parsed = JSON.parse(stdout); if (parsed.status !== 'success') return { status: 'target_not_found', output: null }; return { status: 'success', output: parsed, window: { hwnd: parsed.hwnd, title: parsed.window_title, process_name: parsed.process_name, process_id: parsed.process_id } }; } catch (err: any) { return { status: 'native_api_error', output: null, error: err.message }; }
   }
 
-  public static async findElement(target: WindowsAutomationTarget, timeoutMs: number = 8000): Promise<WindowsNativeResult> {
-    const result = await this.readUIState(target, timeoutMs);
-    return result.status === 'success' && result.element ? result : { status: 'target_not_found', output: null, error: result.error || 'UI element not found.' };
+  public static async getActiveWindow(timeoutMs: number = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    if (!this.isWindows) return { status: 'native_api_error', output: null, error: `Native Windows execution unavailable on '${process.platform}'.` };
+    try {
+      const { stdout } = await this.executePowerShellScript(`
+$ErrorActionPreference='Stop'
+Add-Type @"using System; using System.Runtime.InteropServices; public class ActiveWindow { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }"@
+$h=[ActiveWindow]::GetForegroundWindow(); $p=Get-Process|Where-Object{$_.MainWindowHandle -eq $h}|Select-Object -First 1
+if(-not $p){@{status='target_not_found';error='No active window is available.'}|ConvertTo-Json -Compress;exit 0}
+@{status='success';hwnd=[int64]$h;window_title=$p.MainWindowTitle;process_name=$p.ProcessName;process_id=$p.Id}|ConvertTo-Json -Compress
+`, timeoutMs, abortSignal);
+      const parsed = JSON.parse(stdout);
+      if (parsed.status !== 'success') return { status: 'target_not_found', output: null, error: parsed.error };
+      return { status: 'success', output: parsed, window: { hwnd: parsed.hwnd, title: parsed.window_title, process_name: parsed.process_name, process_id: parsed.process_id } };
+    } catch (err: any) { return { status: 'native_api_error', output: null, error: `Failed to get active window: ${err.message}` }; }
+  }
+
+  public static async enumerateWindows(timeoutMs: number = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    if (!this.isWindows) return { status: 'native_api_error', output: null, error: `Native Windows execution unavailable on '${process.platform}'.` };
+    try {
+      const { stdout } = await this.executePowerShellScript(`
+$ErrorActionPreference='Stop'
+@{status='success';windows=@(Get-Process|Where-Object{$_.MainWindowHandle -ne [IntPtr]::Zero}|ForEach-Object{@{hwnd=[int64]$_.MainWindowHandle;window_title=$_.MainWindowTitle;process_name=$_.ProcessName;process_id=$_.Id}})}|ConvertTo-Json -Compress
+`, timeoutMs, abortSignal);
+      const parsed = JSON.parse(stdout);
+      return { status: parsed.status === 'success' ? 'success' : 'target_not_found', output: parsed };
+    } catch (err: any) { return { status: 'native_api_error', output: null, error: `Failed to enumerate windows: ${err.message}` }; }
+  }
+
+  public static async findElements(descriptor: WindowsElementDescriptor, timeoutMs: number = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('find', descriptor, undefined, timeoutMs, abortSignal);
+  }
+
+  public static async findElement(descriptor: WindowsElementDescriptor, timeoutMs: number = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    const result = await this.findElements(descriptor, timeoutMs, abortSignal);
+    const candidates = result.output?.candidates || [];
+    if (result.status !== 'success') return result;
+    if (candidates.length !== 1) {
+      return {
+        status: 'target_not_found',
+        output: { candidates, diagnostics: result.output?.diagnostics },
+        error: candidates.length === 0
+          ? 'No UI Automation element matched the semantic descriptor.'
+          : `Semantic descriptor matched ${candidates.length} elements; refusing to choose randomly.`,
+        details: JSON.stringify(result.output?.diagnostics || {}),
+      };
+    }
+    return { ...result, output: { ...result.output, element: candidates[0] }, element: candidates[0] };
+  }
+
+  public static async focusElement(descriptor: WindowsElementDescriptor, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('focus', descriptor, undefined, timeoutMs, abortSignal);
+  }
+
+  public static async clickSemanticElement(descriptor: WindowsElementDescriptor, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('click', descriptor, undefined, timeoutMs, abortSignal);
+  }
+
+  public static async typeText(descriptor: WindowsElementDescriptor, text: string, clearExisting = false, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('type', descriptor, { text, clearExisting }, timeoutMs, abortSignal);
+  }
+
+  public static async readElement(descriptor: WindowsElementDescriptor, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('read', descriptor, undefined, timeoutMs, abortSignal);
+  }
+
+  public static async selectElement(descriptor: WindowsElementDescriptor, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('select', descriptor, undefined, timeoutMs, abortSignal);
+  }
+
+  public static async pressKey(descriptor: WindowsElementDescriptor, key: string, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('press', descriptor, { key }, timeoutMs, abortSignal);
+  }
+
+  public static async scroll(descriptor: WindowsElementDescriptor, direction: string, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    return this.runElementOperation('scroll', descriptor, { direction }, timeoutMs, abortSignal);
+  }
+
+  public static async waitForElement(descriptor: WindowsElementDescriptor, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    const deadline = Date.now() + timeoutMs;
+    let lastResult: WindowsNativeResult = { status: 'target_not_found', output: null, error: 'Element not found.' };
+    while (Date.now() < deadline) {
+      if (abortSignal?.aborted) return { status: 'cancelled', output: null, error: 'Waiting for element was cancelled.' };
+      lastResult = await this.findElement(descriptor, Math.min(1000, Math.max(250, deadline - Date.now())), abortSignal);
+      if (lastResult.status === 'success') return lastResult;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    return { ...lastResult, status: 'timeout', error: `Timed out after ${timeoutMs}ms waiting for a unique semantic UI element.` };
+  }
+
+  public static async waitForWindow(target: WindowsAutomationTarget, timeoutMs = 8000, abortSignal?: AbortSignal): Promise<WindowsNativeResult> {
+    const deadline = Date.now() + timeoutMs;
+    let lastResult: WindowsNativeResult = { status: 'target_not_found', output: null, error: 'Window not found.' };
+    while (Date.now() < deadline) {
+      if (abortSignal?.aborted) return { status: 'cancelled', output: null, error: 'Waiting for window was cancelled.' };
+      lastResult = await this.queryWindow(target, Math.min(1000, Math.max(250, deadline - Date.now())));
+      if (lastResult.status === 'success') return lastResult;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    return { ...lastResult, status: 'timeout', error: `Timed out after ${timeoutMs}ms waiting for the target window.` };
+  }
+
+  private static async runElementOperation(
+    operation: string,
+    descriptor: WindowsElementDescriptor,
+    value: { text?: string; clearExisting?: boolean; key?: string; direction?: string } | undefined,
+    timeoutMs: number,
+    abortSignal?: AbortSignal
+  ): Promise<WindowsNativeResult> {
+    if (!this.isWindows) return { status: 'native_api_error', output: null, error: `Native Windows execution unavailable on '${process.platform}'.` };
+    if (operation === 'press' && (!value?.key || !/^[A-Za-z0-9 +^%~(){}\[\]]{1,40}$/.test(value.key))) {
+      return { status: 'security_blocked', output: null, error: 'Keyboard input contains unsupported or unsafe key syntax.' };
+    }
+    const normalizedDescriptor: WindowsElementDescriptor = {
+      ...descriptor,
+      automationId: descriptor.automationId || descriptor.automation_id,
+      name: descriptor.name || descriptor.control_name,
+      controlType: descriptor.controlType || descriptor.control_type,
+      windowTitle: descriptor.windowTitle || descriptor.window_title,
+    };
+    const descriptorJson = JSON.stringify(normalizedDescriptor).replace(/'/g, "''");
+    const valueJson = JSON.stringify(value || {}).replace(/'/g, "''");
+    const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+$d = ConvertFrom-Json '${descriptorJson}'
+$v = ConvertFrom-Json '${valueJson}'
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$window = $null
+$ownedProcesses = @()
+if ($d.processId -or $d.processName -or $d.executable) {
+  $ownedProcesses = @(Get-Process | Where-Object {
+    ($d.processId -and $_.Id -eq [int]$d.processId) -or
+    ($d.processName -and $_.ProcessName -like "*$($d.processName)*") -or
+    ($d.executable -and $_.Path -eq $d.executable)
+  })
+  foreach ($ownedProcess in $ownedProcesses) {
+    if ($ownedProcess.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+    try {
+      $candidateWindow = [System.Windows.Automation.AutomationElement]::FromHandle($ownedProcess.MainWindowHandle)
+      $current = $candidateWindow.Current
+      if ((-not $d.windowTitle -or $current.Name -like "*$($d.windowTitle)*") -and (-not $d.windowClassName -or $current.ClassName -eq $d.windowClassName)) { $window = $candidateWindow; break }
+    } catch {}
+  }
+}
+$windows = @($root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition))
+foreach ($candidateWindow in $windows) {
+  if ($window -ne $null) { break }
+  $current = $candidateWindow.Current
+  $match = $true
+  if ($d.windowTitle -and $current.Name -notlike "*$($d.windowTitle)*") { $match = $false }
+  if ($d.windowClassName -and $current.ClassName -ne $d.windowClassName) { $match = $false }
+  if ($d.processId -and $current.ProcessId -ne [int]$d.processId) { $match = $false }
+  if ($d.processName -or $d.executable) {
+    try { $process = Get-Process -Id $current.ProcessId -ErrorAction Stop; if ($d.processName -and $process.ProcessName -notlike "*$($d.processName)*") { $match = $false }; if ($d.executable -and $process.Path -ne $d.executable) { $match = $false } } catch { $match = $false }
+  }
+  if ($match) { $window = $candidateWindow; break }
+}
+if ($window -eq $null -and -not ($d.windowTitle -or $d.windowClassName -or $d.processId -or $d.processName -or $d.executable)) { $window = $root }
+if ($window -eq $null) { @{ status='target_not_found'; diagnostics=@{ reason='owning_window_not_found'; descriptor=$d } } | ConvertTo-Json -Compress; exit 0 }
+$conditions = New-Object System.Collections.Generic.List[System.Windows.Automation.Condition]
+if ($d.automationId) { $conditions.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, [string]$d.automationId))) }
+if ($d.name) { $conditions.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, [string]$d.name, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase))) }
+if ($d.className) { $conditions.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, [string]$d.className, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase))) }
+if ($d.processId) { $conditions.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$d.processId))) }
+if ($d.controlType) { try { $type = switch ([string]$d.controlType) { 'Button' { [System.Windows.Automation.ControlType]::Button; break } 'Edit' { [System.Windows.Automation.ControlType]::Edit; break } 'Document' { [System.Windows.Automation.ControlType]::Document; break } 'List' { [System.Windows.Automation.ControlType]::List; break } 'ListItem' { [System.Windows.Automation.ControlType]::ListItem; break } 'ComboBox' { [System.Windows.Automation.ControlType]::ComboBox; break } 'CheckBox' { [System.Windows.Automation.ControlType]::CheckBox; break } 'RadioButton' { [System.Windows.Automation.ControlType]::RadioButton; break } 'Text' { [System.Windows.Automation.ControlType]::Text; break } 'Window' { [System.Windows.Automation.ControlType]::Window; break } default { throw 'Unsupported control type.' } }; $conditions.Add((New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type))) } catch { @{ status='target_not_found'; diagnostics=@{ reason='invalid_control_type'; controlType=$d.controlType } } | ConvertTo-Json -Compress; exit 0 } }
+if ($conditions.Count -eq 0 -and '${operation}' -ne 'find') { @{ status='target_not_found'; diagnostics=@{ reason='empty_semantic_descriptor' } } | ConvertTo-Json -Compress; exit 0 }
+$condition = if ($conditions.Count -eq 0) { [System.Windows.Automation.Condition]::TrueCondition } elseif ($conditions.Count -eq 1) { $conditions[0] } else { New-Object System.Windows.Automation.AndCondition(,$conditions.ToArray()) }
+$elements = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition))
+$focusedElement = [System.Windows.Automation.AutomationElement]::FocusedElement
+$mapped = @($elements | ForEach-Object { $r=$_.Current.BoundingRectangle; [PSCustomObject]@{ name=$_.Current.Name; automation_id=$_.Current.AutomationId; control_type=$_.Current.ControlType.ProgrammaticName; class_name=$_.Current.ClassName; is_enabled=$_.Current.IsEnabled; is_focused=$false; process_id=$_.Current.ProcessId; value=''; bounds=@{x=$r.X;y=$r.Y;width=$r.Width;height=$r.Height} } })
+for ($i=0; $i -lt $elements.Count; $i++) { try { $mapped[$i].is_focused = (($elements[$i].GetRuntimeId() -join ',') -eq ($focusedElement.GetRuntimeId() -join ',')) } catch {} }
+if ($elements.Count -eq 0) { @{ status='target_not_found'; candidates=@(); diagnostics=@{ reason='no_match'; descriptor=$d; window=$window.Current.Name } } | ConvertTo-Json -Compress; exit 0 }
+if ('${operation}' -eq 'find') { @{ status='success'; candidates=$mapped; diagnostics=@{ match_count=$elements.Count; descriptor=$d; window=$window.Current.Name } } | ConvertTo-Json -Compress; exit 0 }
+if ($elements.Count -ne 1) { @{ status='target_not_found'; candidates=$mapped; diagnostics=@{ reason='ambiguous_match'; match_count=$elements.Count; descriptor=$d } } | ConvertTo-Json -Compress; exit 0 }
+$element = $elements[0]
+try {
+  switch ('${operation}') {
+    'focus' { $element.SetFocus(); $mechanism='UIA_FOCUS' }
+    'read' { try { $vp=$element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern); $mapped[0].value=$vp.Current.Value } catch {}; $mechanism='UIA_READ' }
+    'type' { $element.SetFocus(); $vp=$element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern); if ($vp.Current.IsReadOnly) { throw 'Target is read-only.' }; $newValue=if ($v.clearExisting) { [string]$v.text } else { [string]$vp.Current.Value + [string]$v.text }; $vp.SetValue($newValue); $mapped[0].value=$newValue; $mechanism='UIA_VALUE_PATTERN' }
+    'select' { $sp=$element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern); $sp.Select(); $mechanism='UIA_SELECTION_ITEM_PATTERN' }
+    'press' { $element.SetFocus(); [System.Windows.Forms.SendKeys]::SendWait([string]$v.key); $mechanism='FOCUSED_SEND_KEYS' }
+    'scroll' { $element.SetFocus(); $sc=$element.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern); $amount=[System.Windows.Automation.ScrollAmount]::LargeIncrement; if ([string]$v.direction -match 'up|left') { $amount=[System.Windows.Automation.ScrollAmount]::LargeDecrement }; if ([string]$v.direction -match 'left|right') { $sc.ScrollHorizontal($amount) } else { $sc.ScrollVertical($amount) }; $mechanism='UIA_SCROLL_PATTERN' }
+    'click' { try { $ip=$element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); $ip.Invoke(); $mechanism='UIA_INVOKE_PATTERN' } catch { try { $sp=$element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern); $sp.Select(); $mechanism='UIA_SELECTION_ITEM_PATTERN' } catch { throw 'Target does not expose an invokable UI Automation pattern.' } } }
+  }
+  @{ status='success'; mechanism=$mechanism; element=$mapped[0] } | ConvertTo-Json -Compress
+} catch { @{ status='target_not_found'; diagnostics=@{ reason='stale_or_unsupported_element'; error=$_.Exception.Message; descriptor=$d } } | ConvertTo-Json -Compress }
+`;
+    try {
+      const { stdout } = await this.executePowerShellScript(script, timeoutMs, abortSignal);
+      const parsed = JSON.parse(stdout);
+      if (parsed.status !== 'success') return { status: 'target_not_found', output: parsed, error: parsed.diagnostics?.reason || 'Semantic UI Automation operation failed.', details: JSON.stringify(parsed.diagnostics || {}) };
+      return { status: 'success', output: parsed, element: parsed.element, details: parsed.mechanism };
+    } catch (err: any) { return { status: 'native_api_error', output: null, error: `UI Automation operation failed: ${err.message}` }; }
   }
 
   /**

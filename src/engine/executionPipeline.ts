@@ -48,10 +48,12 @@ export class ExecutionPipeline {
     let resolvedParameters: Record<string, any> = {};
     let finalOutput: any = null;
     let finalError: { category: ExecutionErrorCategory; message: string; attempt: number } | null = null;
-    let verificationResult: { status: 'passed' | 'failed' | 'skipped'; details?: string } = {
+    let verificationResult: StepExecutionResult['verification'] = {
       status: 'skipped',
       details: '',
     };
+    let outcome: StepExecutionResult['outcome'] = 'EXECUTED';
+    const recoveryAttempts: string[] = [];
 
     // 1. Circuit breaker: Check emergency stop / pause before starting step
     if (controlState?.isEmergencyStop()) {
@@ -61,6 +63,7 @@ export class ExecutionPipeline {
         action: step.action_name,
         target: step.target_element,
         status: 'failed',
+        outcome: 'FAILED',
         duration_ms: 0,
         attempts: 0,
         output: null,
@@ -82,6 +85,7 @@ export class ExecutionPipeline {
         action: step.action_name,
         target: step.target_element,
         status: 'failed',
+        outcome: 'FAILED',
         duration_ms: 0,
         attempts: 0,
         output: null,
@@ -112,6 +116,7 @@ export class ExecutionPipeline {
         action: step.action_name,
         target: step.target_element,
         status: 'failed',
+        outcome: 'FAILED',
         duration_ms: totalDuration,
         attempts: 0,
         output: null,
@@ -197,10 +202,21 @@ export class ExecutionPipeline {
           parameters: resolvedParameters,
           verificationType: step.verification_type,
           expectedResult: step.expected_result,
+          verification: step.verification,
           driverOutput: finalOutput,
           preFileHash,
         }, this.stateProbe);
         verificationResult = verif;
+
+        if (verif.status === 'executed_unverified') {
+          outcome = 'EXECUTED_UNVERIFIED';
+          finalError = {
+            category: ExecutionErrorCategory.VERIFICATION_FAILED,
+            message: verif.details || 'Action executed without a meaningful postcondition.',
+            attempt: currentAttempt,
+          };
+          break;
+        }
 
         if (verif.status === 'failed') {
           const heal = SafeHealer.nextStrategy(
@@ -213,6 +229,7 @@ export class ExecutionPipeline {
           );
           if (heal) {
             usedHealStrategies.push(heal.strategy);
+            recoveryAttempts.push(heal.strategy);
             // A healing operation is observable and audited just like a step attempt.
             telemetry.push({
               attempt_number: currentAttempt,
@@ -230,8 +247,9 @@ export class ExecutionPipeline {
                   actionName: step.action_name, targetElement: step.target_element,
                   parameters: resolvedParameters, verificationType: step.verification_type,
                   expectedResult: step.expected_result, driverOutput: finalOutput, preFileHash,
+                  verification: step.verification,
                 }, this.stateProbe);
-                if (verificationResult.status === 'passed') { isSuccess = true; break; }
+                if (verificationResult.status === 'passed') { isSuccess = true; outcome = 'RECOVERED'; break; }
               } else if (heal.focusTarget) {
                 const focus = await this.stepExecutor.executeAttempt(
                   'focus_window', heal.focusTarget.window_title || step.target_element,
@@ -289,6 +307,7 @@ export class ExecutionPipeline {
 
         // Both execution and verification passed
         isSuccess = true;
+        outcome = usedHealStrategies.length > 0 || currentAttempt > 1 ? 'RECOVERED' : 'VERIFIED';
         break;
       } else {
         // Execution attempt failed
@@ -338,12 +357,22 @@ export class ExecutionPipeline {
       action: step.action_name,
       target: step.target_element,
       status: isSuccess ? 'success' : 'failed',
+      outcome: isSuccess ? outcome : outcome === 'EXECUTED_UNVERIFIED' ? outcome : 'FAILED',
       duration_ms: totalDuration,
       attempts: telemetry.length,
       output: finalOutput,
       resolved_parameters: resolvedParameters,
       error: isSuccess ? null : finalError,
-      verification: verificationResult,
+      verification: {
+        ...verificationResult,
+        diagnostics: {
+          action_attempted: step.action_name,
+          verification_attempted: step.verification?.type || step.verification_type || ActionRegistry.getDefaultVerificationType(step.action_name) || 'none',
+          verification_result: verificationResult.status,
+          recovery_attempted: recoveryAttempts,
+          final_result: isSuccess ? outcome : outcome === 'EXECUTED_UNVERIFIED' ? outcome : 'FAILED',
+        },
+      },
       telemetry,
     };
   }

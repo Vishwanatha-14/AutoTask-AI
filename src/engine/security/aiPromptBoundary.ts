@@ -94,6 +94,14 @@ export class AIPromptBoundary {
         });
         continue;
       }
+      if (!ActionRegistry.isPlannerAvailable(actionName)) {
+        const availability = ActionRegistry.getAvailability(actionName);
+        rejectedSteps.push({
+          step_order: stepOrder,
+          reason: JSON.stringify({ action: actionName, implementationStatus: availability.status, platform: process.platform, reason: availability.reason, alternative: availability.alternative }),
+        });
+        continue;
+      }
 
       const stepDef: StepDefinition = {
         id: stepRaw.id || `ai-step-${Date.now()}-${stepOrder}`,

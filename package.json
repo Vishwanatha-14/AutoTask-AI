@@ -15,7 +15,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx test_phase7.ts"
+    "test": "tsx test_phase7.ts",
+    "smoke:milestone4b": "tsx test_milestone4b_smoke.ts",
+    "test:capabilities": "tsx test_action_capabilities.ts"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",

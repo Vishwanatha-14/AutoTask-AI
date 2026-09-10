@@ -14,6 +14,7 @@ import { IExecutionDriver, ExecutionDriverResult, ExecutionErrorCategory } from 
 import { WindowsAutomationBridge } from './windows/windowsAutomationBridge';
 import { WindowsAutomationTarget } from './windows/types';
 import { AppAllowlist } from './windows/appAllowlist';
+import { ActionRegistry } from '../actionRegistry';
 
 export class NativeDriver implements IExecutionDriver {
   public readonly name = 'native';
@@ -52,6 +53,23 @@ export class NativeDriver implements IExecutionDriver {
         output: null,
         error: 'Execution cancelled before dispatch to native driver.',
         errorCategory: ExecutionErrorCategory.CANCELLED,
+      };
+    }
+
+    const availability = ActionRegistry.getAvailability(actionName);
+    if (!availability.available) {
+      return {
+        status: 'native_api_error',
+        output: null,
+        error: JSON.stringify({
+          action: actionName,
+          implementationStatus: availability.status,
+          platform: process.platform,
+          reason: availability.reason,
+          alternative: availability.alternative,
+        }),
+        errorCategory: ExecutionErrorCategory.NATIVE_API_ERROR,
+        details: 'ACTION_CAPABILITY_UNAVAILABLE',
       };
     }
 
@@ -118,6 +136,58 @@ export class NativeDriver implements IExecutionDriver {
           };
         }
 
+        case 'focus_element':
+        case 'click_element':
+        case 'click_button':
+        case 'type_text':
+        case 'read_ui_state':
+        case 'select_element':
+        case 'press_key':
+        case 'scroll':
+        case 'wait_for_element': {
+          const descriptor = {
+            automationId: parameters.automation_id,
+            name: parameters.control_name || parameters.target_name || targetElement,
+            controlType: parameters.control_type,
+            className: parameters.class_name,
+            processId: parameters.process_id,
+            processName: parameters.process_name,
+            executable: parameters.executable,
+            windowTitle: parameters.window_title,
+            windowClassName: parameters.window_class_name,
+          };
+          let res;
+          if (actionName === 'focus_element') res = await WindowsAutomationBridge.focusElement(descriptor, timeoutMs, abortSignal);
+          else if ((actionName === 'click_element' || actionName === 'click_button') && parameters.allow_coordinate_fallback === true && typeof parameters.x === 'number' && typeof parameters.y === 'number') {
+            res = await WindowsAutomationBridge.clickElement({ ...descriptor, x: parameters.x, y: parameters.y, allow_coordinate_fallback: true }, timeoutMs, abortSignal);
+          } else if (actionName === 'click_element' || actionName === 'click_button') res = await WindowsAutomationBridge.clickSemanticElement(descriptor, timeoutMs, abortSignal);
+          else if (actionName === 'type_text') res = await WindowsAutomationBridge.typeText(descriptor, String(parameters.text ?? parameters.value ?? ''), parameters.clear_existing === true, timeoutMs, abortSignal);
+          else if (actionName === 'read_ui_state') res = await WindowsAutomationBridge.readElement(descriptor, timeoutMs, abortSignal);
+          else if (actionName === 'select_element') res = await WindowsAutomationBridge.selectElement(descriptor, timeoutMs, abortSignal);
+          else if (actionName === 'press_key') res = await WindowsAutomationBridge.pressKey(descriptor, String(parameters.key || ''), timeoutMs, abortSignal);
+          else if (actionName === 'scroll') res = await WindowsAutomationBridge.scroll(descriptor, String(parameters.direction || 'down'), timeoutMs, abortSignal);
+          else res = await WindowsAutomationBridge.waitForElement(descriptor, timeoutMs, abortSignal);
+          return {
+            status: res.status,
+            output: res.output,
+            error: res.error,
+            details: res.details,
+            errorCategory: res.status === 'target_not_found' || res.status === 'timeout'
+              ? ExecutionErrorCategory.TARGET_NOT_FOUND
+              : res.status !== 'success' ? ExecutionErrorCategory.NATIVE_API_ERROR : undefined,
+          };
+        }
+
+        case 'wait_for_window': {
+          const target: WindowsAutomationTarget = {
+            window_title: parameters.window_title || targetElement,
+            process_name: parameters.process_name,
+            hwnd: parameters.hwnd,
+          };
+          const res = await WindowsAutomationBridge.waitForWindow(target, timeoutMs, abortSignal);
+          return { status: res.status, output: res.output, error: res.error, details: res.details, errorCategory: res.status !== 'success' ? ExecutionErrorCategory.TARGET_NOT_FOUND : undefined };
+        }
+
         case 'close_application':
         case 'close_window': {
           const target: WindowsAutomationTarget = {
@@ -139,33 +209,8 @@ export class NativeDriver implements IExecutionDriver {
           };
         }
 
-        // --- UI AUTOMATION & USER INPUT ---
-        case 'click_button':
-        case 'click_element': {
-          const target: WindowsAutomationTarget = {
-            control_name: parameters.target_name || targetElement,
-            automation_id: parameters.automation_id,
-            control_type: parameters.control_type,
-            window_title: parameters.window_title,
-            x: parameters.x,
-            y: parameters.y,
-          };
-          const res = await WindowsAutomationBridge.clickElement(target, timeoutMs, abortSignal);
-          return {
-            status: res.status,
-            output: res.output,
-            error: res.error,
-            details: res.details,
-            errorCategory: res.status === 'target_not_found'
-              ? ExecutionErrorCategory.TARGET_NOT_FOUND
-              : res.status !== 'success'
-              ? ExecutionErrorCategory.NATIVE_API_ERROR
-              : undefined,
-          };
-        }
-
         case 'fill_input':
-        case 'type_text': {
+        {
           const text = parameters.text !== undefined ? String(parameters.text) : parameters.value !== undefined ? String(parameters.value) : '';
           const target: WindowsAutomationTarget = {
             control_name: parameters.control_name || targetElement,
@@ -196,23 +241,6 @@ export class NativeDriver implements IExecutionDriver {
             hwnd: parameters.hwnd,
           };
           const res = await WindowsAutomationBridge.saveDocument(target, timeoutMs, abortSignal);
-          return {
-            status: res.status,
-            output: res.output,
-            error: res.error,
-            details: res.details,
-            errorCategory: res.status !== 'success' ? ExecutionErrorCategory.NATIVE_API_ERROR : undefined,
-          };
-        }
-
-        case 'read_ui_state': {
-          const target: WindowsAutomationTarget = {
-            control_name: parameters.control_name || targetElement,
-            automation_id: parameters.automation_id,
-            control_type: parameters.control_type,
-            window_title: parameters.window_title,
-          };
-          const res = await WindowsAutomationBridge.readUIState(target, timeoutMs, abortSignal);
           return {
             status: res.status,
             output: res.output,

@@ -35,6 +35,11 @@ export interface StepDefinition {
   target_element: string;
   parameters: Record<string, any>;
   expected_result?: string;
+  verification?: {
+    type?: string;
+    expectedValue?: string;
+    parameters?: Record<string, any>;
+  };
   verification_type?: string;
   timeout_sec?: number;
   timeout_seconds?: number;
@@ -76,6 +81,7 @@ export interface StepExecutionResult {
   action: string;
   target: string;
   status: 'success' | 'failed';
+  outcome: 'EXECUTED' | 'VERIFIED' | 'RECOVERED' | 'EXECUTED_UNVERIFIED' | 'FAILED';
   duration_ms: number;
   attempts: number;
   output: any;
@@ -86,8 +92,15 @@ export interface StepExecutionResult {
     attempt: number;
   } | null;
   verification: {
-    status: 'passed' | 'failed' | 'skipped';
+    status: 'passed' | 'failed' | 'skipped' | 'executed_unverified';
     details?: string;
+    diagnostics?: {
+      action_attempted: string;
+      verification_attempted: string;
+      verification_result: string;
+      recovery_attempted: string[];
+      final_result: string;
+    };
   };
   telemetry: StepAttemptTelemetry[];
 }
