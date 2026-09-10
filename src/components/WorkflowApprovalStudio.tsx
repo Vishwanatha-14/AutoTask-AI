@@ -12,10 +12,17 @@ import {
   Layers, 
   ArrowRight,
   Clock,
-  RefreshCw
+  RefreshCw,
+  Trash2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '@/lib/utils';
+
+// Natural-Language Workflow Creation is intentionally paused in the current UI.
+// Preserve the planner -> structured workflow -> Action Registry -> application
+// resolution -> security -> approval -> execution -> verification path for a
+// future release when intent interpretation is reliable enough for users.
+const WRITE_WORKFLOW_UI_ENABLED = false;
 
 export function WorkflowApprovalStudio() {
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
@@ -25,6 +32,11 @@ export function WorkflowApprovalStudio() {
   const [inspectWorkflow, setInspectWorkflow] = useState<Workflow | null>(null);
   const [executingId, setExecutingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [instruction, setInstruction] = useState('');
+  const [authoring, setAuthoring] = useState(false);
+  const [removalTarget, setRemovalTarget] = useState<Workflow | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   const fetchWorkflows = async () => {
     setLoading(true);
@@ -44,7 +56,7 @@ export function WorkflowApprovalStudio() {
     fetchWorkflows();
 
     const unsub = connectAgentWebSocket((msg) => {
-      if (['WORKFLOW_DETECTED', 'WORKFLOW_APPROVED', 'WORKFLOW_REJECTED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.type)) {
+      if (['WORKFLOW_DETECTED', 'WORKFLOW_APPROVED', 'WORKFLOW_REJECTED', 'WORKFLOW_REMOVED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED', 'EXECUTION_FAILED'].includes(msg.type)) {
         // Silently refresh list from backend
         agentApi.listWorkflows(filter === 'all' ? undefined : filter)
           .then(setWorkflows)
@@ -66,6 +78,27 @@ export function WorkflowApprovalStudio() {
       setActionError(err.message || 'Task mining cycle failed.');
     } finally {
       setMining(false);
+    }
+  };
+
+  const handleCreateWorkflow = async () => {
+    setAuthoring(true);
+    setActionError(null);
+    try {
+      await agentApi.createWorkflowFromInstruction(instruction);
+      setFilter('all');
+      await fetchWorkflows();
+    } catch (err: any) {
+      const message = err.code === 'AI_UNAVAILABLE'
+        ? 'AI planning is temporarily unavailable. Check your Gemini configuration.'
+        : err.code === 'UNSAFE_REQUEST'
+        ? 'This workflow was blocked by AutoTask AI security policy.'
+        : err.code === 'UNSUPPORTED_REQUEST'
+        ? 'I understand the request, but this action is not currently supported.'
+        : err.message || 'The workflow instruction could not be converted into a valid plan.';
+      setActionError(message);
+    } finally {
+      setAuthoring(false);
     }
   };
 
@@ -105,6 +138,24 @@ export function WorkflowApprovalStudio() {
     }
   };
 
+  const handleRemove = async () => {
+    if (!removalTarget) return;
+    const workflow = removalTarget;
+    setRemovingId(workflow.id);
+    setActionError(null);
+    try {
+      await agentApi.deleteWorkflow(workflow.id);
+      setWorkflows((current) => current.filter((item) => item.id !== workflow.id));
+      setRemovalTarget(null);
+      setSuccessMessage('Workflow removed successfully.');
+      window.setTimeout(() => setSuccessMessage(null), 3500);
+    } catch (err: any) {
+      setActionError(err.message || 'Unable to remove workflow. Please try again.');
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
   return (
     <div className="space-y-8 animate-in fade-in duration-500">
       {/* Header */}
@@ -123,6 +174,48 @@ export function WorkflowApprovalStudio() {
           {mining ? "Mining Task Patterns..." : "Run Task Mining"}
         </button>
       </div>
+
+      {WRITE_WORKFLOW_UI_ENABLED && (
+        <div className="p-6 glass-panel rounded-[2rem] border border-accent-blue/20 space-y-4">
+        <div>
+          <h2 className="text-lg font-black text-white">Write a workflow</h2>
+          <p className="text-xs text-text-dim mt-1">Describe a supported desktop task in one sentence. The workflow is created with approval and can be run below.</p>
+        </div>
+        <div className="flex flex-col lg:flex-row gap-3">
+          <input
+            value={instruction}
+            onChange={(event) => setInstruction(event.target.value)}
+            className="flex-1 px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-sm text-white outline-none focus:border-accent-blue/50"
+            placeholder="Describe the desktop task you want to automate"
+          />
+          <button
+            onClick={handleCreateWorkflow}
+            disabled={authoring || !instruction.trim()}
+            className="px-6 py-3 bg-accent-blue/20 text-accent-blue border border-accent-blue/40 rounded-xl text-xs font-black uppercase tracking-widest disabled:opacity-40"
+          >
+            {authoring ? 'Creating...' : 'Create Workflow'}
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-text-dim">Suggestion:</span>
+          <button
+            type="button"
+            onClick={() => setInstruction('Open a browser and go to chess.com')}
+            className="px-3 py-1.5 rounded-lg bg-accent-blue/10 border border-accent-blue/30 text-accent-blue hover:bg-accent-blue/20 transition-colors"
+          >
+            Open a browser and go to chess.com
+          </button>
+        </div>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs">{actionError}</div>
+      )}
+
+      {successMessage && (
+        <div className="p-4 rounded-xl bg-green-500/10 border border-green-500/30 text-green-300 text-xs">{successMessage}</div>
+      )}
 
       {/* Filters */}
       <div className="flex items-center gap-3 border-b border-white/5 pb-4">
@@ -245,11 +338,18 @@ export function WorkflowApprovalStudio() {
 
                 <button
                   onClick={() => handleExecute(wf.id)}
-                  disabled={executingId === wf.id}
-                  className="w-full flex items-center justify-center gap-2 py-3 bg-white text-bg-dark hover:bg-accent-blue hover:text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-all shadow-lg"
+                  disabled={executingId === wf.id || wf.approval_status !== 'approved'}
+                  className="w-full flex items-center justify-center gap-2 py-3 bg-white text-bg-dark hover:bg-accent-blue hover:text-white rounded-xl text-[10px] font-black uppercase tracking-widest transition-all shadow-lg disabled:opacity-30 disabled:cursor-not-allowed"
                 >
                   <Play className={cn("w-3.5 h-3.5", executingId === wf.id && "animate-spin")} />
-                  {executingId === wf.id ? "Executing..." : "Run Automation"}
+                  {executingId === wf.id ? "Executing..." : wf.approval_status === 'approved' ? "Run Automation" : "Approve to Run"}
+                </button>
+                <button
+                  onClick={() => setRemovalTarget(wf)}
+                  disabled={removingId === wf.id}
+                  className="w-full flex items-center justify-center gap-2 py-2.5 bg-red-500/5 text-red-300/80 border border-red-500/20 hover:bg-red-500/10 hover:text-red-200 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all disabled:opacity-40"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Remove
                 </button>
               </div>
             </motion.div>
@@ -259,6 +359,39 @@ export function WorkflowApprovalStudio() {
 
       {/* Inspector Modal */}
       <AnimatePresence>
+        {removalTarget && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-6">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="w-full max-w-md bg-zinc-900 border border-white/10 rounded-[2rem] p-7 shadow-2xl space-y-5"
+            >
+              <div>
+                <h2 className="text-lg font-black text-white">Remove workflow?</h2>
+                <p className="text-sm text-text-dim mt-2">Are you sure you want to remove <span className="text-white font-semibold">{removalTarget.name}</span>?</p>
+                <p className="text-xs text-text-dim mt-2">This permanently deletes the workflow and any dependent triggers.</p>
+              </div>
+              <div className="flex justify-end gap-3">
+                <button
+                  onClick={() => setRemovalTarget(null)}
+                  disabled={removingId !== null}
+                  className="px-5 py-2.5 bg-white/5 text-zinc-300 border border-white/10 hover:bg-white/10 rounded-xl text-xs font-black uppercase tracking-widest disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleRemove}
+                  disabled={removingId !== null}
+                  className="px-5 py-2.5 bg-red-500/20 text-red-300 border border-red-500/40 hover:bg-red-500/30 rounded-xl text-xs font-black uppercase tracking-widest disabled:opacity-40"
+                >
+                  {removingId ? 'Removing...' : 'Remove'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
         {inspectWorkflow && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-6">
             <motion.div

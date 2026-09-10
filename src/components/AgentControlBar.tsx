@@ -140,16 +140,16 @@ export function AgentControlBar({ status, wsConnected, onRefresh }: AgentControl
 
         <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 flex items-center justify-between">
           <div>
-            <p className="text-[10px] font-black text-text-dim uppercase tracking-widest">Workflows Detected</p>
-            <p className="text-2xl font-light text-purple-400 tracking-tight mt-1">{status.detected_workflows_count}</p>
+            <p className="text-[10px] font-black text-text-dim uppercase tracking-widest">Automations Completed</p>
+            <p className="text-2xl font-light text-purple-400 tracking-tight mt-1">{status.executions_completed_count}</p>
           </div>
           <Cpu className="w-5 h-5 text-purple-400 opacity-50" />
         </div>
 
         <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/5 flex items-center justify-between">
           <div>
-            <p className="text-[10px] font-black text-text-dim uppercase tracking-widest">Approved Automations</p>
-            <p className="text-2xl font-light text-green-400 tracking-tight mt-1">{status.approved_workflows_count}</p>
+            <p className="text-[10px] font-black text-text-dim uppercase tracking-widest">Execution Errors</p>
+            <p className="text-2xl font-light text-green-400 tracking-tight mt-1">{status.executions_failed_count}</p>
           </div>
           <ShieldCheck className="w-5 h-5 text-green-400 opacity-50" />
         </div>

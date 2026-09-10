@@ -106,6 +106,29 @@ export class ActionRegistry {
       },
     });
 
+    ActionRegistry.register({
+      name: 'navigate_browser',
+      category: 'browser',
+      description: 'Open a validated URL in an approved browser application',
+      isRetryableByDefault: true,
+      defaultTimeoutSec: 20,
+      riskLevel: ActionRiskLevel.LOW,
+      requiresConfirmation: false,
+      parameterSchema: {
+        application: { name: 'application', type: 'string', required: true },
+        url: { name: 'url', type: 'string', required: true },
+      },
+      verificationRequirements: {
+        defaultVerificationType: 'window_present',
+        expectedResultTemplate: 'Browser opened the requested URL',
+      },
+      securityPolicy: {
+        isDestructive: false,
+        isNetworkBound: true,
+        requiresElevation: false,
+      },
+    });
+
     // 3. click_button / click_element
     ActionRegistry.register({
       name: 'click_button',
@@ -151,6 +174,31 @@ export class ActionRegistry {
       verificationRequirements: {
         defaultVerificationType: 'input_value_equals',
         expectedResultTemplate: 'Text set in target control',
+      },
+      securityPolicy: {
+        isDestructive: false,
+        isNetworkBound: false,
+        requiresElevation: false,
+      },
+    });
+
+    ActionRegistry.register({
+      name: 'type_text',
+      category: 'system',
+      description: 'Write text into an approved desktop UI control',
+      isRetryableByDefault: true,
+      defaultTimeoutSec: 15,
+      riskLevel: ActionRiskLevel.LOW,
+      requiresConfirmation: false,
+      parameterSchema: {
+        text: { name: 'text', type: 'string', required: true },
+        control_type: { name: 'control_type', type: 'string', required: false },
+        window_title: { name: 'window_title', type: 'string', required: false },
+        clear_existing: { name: 'clear_existing', type: 'boolean', required: false },
+      },
+      verificationRequirements: {
+        defaultVerificationType: 'input_value_equals',
+        expectedResultTemplate: 'Requested text is present in the target control',
       },
       securityPolicy: {
         isDestructive: false,
@@ -208,6 +256,21 @@ export class ActionRegistry {
         isNetworkBound: false,
         requiresElevation: false,
       },
+    });
+
+    ActionRegistry.register({
+      name: 'save_document',
+      category: 'office',
+      description: 'Save the focused document in an approved desktop application',
+      isRetryableByDefault: false,
+      defaultTimeoutSec: 10,
+      riskLevel: ActionRiskLevel.LOW,
+      requiresConfirmation: false,
+      parameterSchema: {
+        process_name: { name: 'process_name', type: 'string', required: true },
+      },
+      verificationRequirements: { defaultVerificationType: 'window_present', expectedResultTemplate: 'Document save command completed' },
+      securityPolicy: { isDestructive: false, isNetworkBound: false, requiresElevation: false },
     });
 
     // 7. edit_cell

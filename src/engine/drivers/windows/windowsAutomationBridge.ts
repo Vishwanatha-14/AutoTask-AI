@@ -56,7 +56,11 @@ export class WindowsAutomationBridge {
             if (error.killed || abortSignal?.aborted) {
               return reject(new Error(`Native automation timed out after ${timeoutMs}ms or was cancelled.`));
             }
-            return reject(new Error(stderr || error.message));
+            const rawMessage = stderr || error.message;
+            const message = rawMessage.includes('#< CLIXML')
+              ? 'Windows could not start the requested application. Verify that it is installed.'
+              : rawMessage.replace(/#< CLIXML[\s\S]*/i, '').trim() || error.message;
+            return reject(new Error(message));
           }
           resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
         }
@@ -119,13 +123,57 @@ Add-Type @"
 "@
 
 $appName = '${exeName.replace(/'/g, "''")}'
-$processName = [System.IO.Path]::GetFileNameWithoutExtension($appName)
 $argsList = ConvertFrom-Json '${argsJson.replace(/'/g, "''")}'
 
+# Resolve only trusted application sources: PATH, matching known install
+# locations, and exact Start Menu shortcuts. Never choose the first available
+# executable: a failed lookup must remain a failed lookup.
+$candidatePaths = @(
+  [PSCustomObject]@{ names = @('steam'); path = "$env:ProgramFiles\\Steam\\steam.exe" },
+  [PSCustomObject]@{ names = @('steam'); path = "\${env:ProgramFiles(x86)}\\Steam\\steam.exe" },
+  [PSCustomObject]@{ names = @('brave'); path = "$env:LocalAppData\\Programs\\BraveSoftware\\Brave-Browser\\Application\\brave.exe" },
+  [PSCustomObject]@{ names = @('chrome', 'google chrome'); path = "$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe" },
+  [PSCustomObject]@{ names = @('firefox', 'mozilla firefox'); path = "$env:ProgramFiles\\Mozilla Firefox\\firefox.exe" },
+  [PSCustomObject]@{ names = @('microsoft edge', 'edge'); path = "$env:ProgramFiles\\Microsoft\\Edge\\Application\\msedge.exe" }
+)
+$resolved = Get-Command $appName -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -eq 'Application' } | Select-Object -First 1
+if ($null -eq $resolved) {
+  $candidate = $candidatePaths |
+    Where-Object { $_.names -contains $appName.ToLowerInvariant() -and (Test-Path $_.path) } |
+    Select-Object -First 1
+  if ($null -ne $candidate) { $resolved = $candidate.path }
+}
+
+if ($null -eq $resolved) {
+  $shortcutRoots = @(
+    "$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs",
+    "$env:AppData\\Microsoft\\Windows\\Start Menu\\Programs"
+  )
+  $shell = New-Object -ComObject WScript.Shell
+  $matches = @()
+  foreach ($shortcut in @(Get-ChildItem -Path $shortcutRoots -Filter '*.lnk' -File -Recurse -ErrorAction SilentlyContinue)) {
+    $link = $shell.CreateShortcut($shortcut.FullName)
+    $target = $link.TargetPath
+    $targetName = [System.IO.Path]::GetFileNameWithoutExtension($target)
+    if (($shortcut.BaseName -ieq $appName -or $targetName -ieq $appName) -and $target -and (Test-Path $target) -and [System.IO.Path]::GetExtension($target) -ieq '.exe') {
+      $matches += $target
+    }
+  }
+  $matches = @($matches | Select-Object -Unique)
+  if ($matches.Count -gt 1) { throw "Multiple installed applications match '$appName'. Please choose one." }
+  if ($matches.Count -eq 1) { $resolved = $matches[0] }
+}
+
+if ($null -eq $resolved) {
+  throw "Application '$appName' was not found. Install it or add its executable to PATH."
+}
+$launchPath = if ($resolved -is [string]) { $resolved } else { $resolved.Source }
+$processName = [System.IO.Path]::GetFileNameWithoutExtension($launchPath)
+
 if ($argsList -and $argsList.Count -gt 0) {
-  $proc = Start-Process -FilePath $appName -ArgumentList $argsList -PassThru
+  $proc = Start-Process -FilePath $launchPath -ArgumentList $argsList -PassThru
 } else {
-  $proc = Start-Process -FilePath $appName -PassThru
+  $proc = Start-Process -FilePath $launchPath -PassThru
 }
 $null = $proc.WaitForInputIdle(5000)
 
@@ -159,7 +207,7 @@ if ($hwnd -eq [IntPtr]::Zero) {
   process_name = $processName
   hwnd = [int64]$hwnd
   window_title = $title
-  application = $appName
+  application = $launchPath
 } | ConvertTo-Json -Compress
 `;
 
@@ -383,6 +431,10 @@ $targetWindow = $null
 if ($winTitle -ne "") {
   $winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $winTitle, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
   $targetWindow = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $winCond)
+  if ($targetWindow -eq $null) {
+    $targetWindow = @($root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) |
+      Where-Object { $_.Current.Name -like "*$winTitle*" } | Select-Object -First 1
+  }
 }
 
 if ($targetWindow -eq $null) {
@@ -407,6 +459,12 @@ if ($autoId -ne "") {
 if ($targetElement -eq $null -and $ctrlName -ne "") {
   $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $ctrlName, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
   $targetElement = $targetWindow.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+}
+
+if ($targetElement -eq $null -and '${(target.control_type || '').replace(/'/g, "''")}' -ne '') {
+  $controlType = '${(target.control_type || '').replace(/'/g, "''")}'
+  $typeCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::$controlType)
+  $targetElement = $targetWindow.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $typeCondition)
 }
 
 if ($targetElement -ne $null) {
@@ -548,6 +606,10 @@ $targetWindow = $null
 if ($winTitle -ne "") {
   $winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $winTitle, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
   $targetWindow = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, $winCond)
+  if ($targetWindow -eq $null) {
+    $targetWindow = @($root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)) |
+      Where-Object { $_.Current.Name -like "*$winTitle*" } | Select-Object -First 1
+  }
 }
 
 if ($targetWindow -eq $null) {
@@ -563,6 +625,12 @@ if ($autoId -ne "") {
 if ($targetElement -eq $null -and $ctrlName -ne "") {
   $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $ctrlName, [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
   $targetElement = $targetWindow.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+}
+
+if ($targetElement -eq $null -and '${(target.control_type || '').replace(/'/g, "''")}' -ne '') {
+  $controlType = '${(target.control_type || '').replace(/'/g, "''")}'
+  $typeCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::$controlType)
+  $targetElement = $targetWindow.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $typeCondition)
 }
 
 # If element found, try UIAutomation ValuePattern
@@ -611,6 +679,30 @@ if ($targetElement -ne $null) {
         output: null,
         error: `Failed to fill input: ${err.message}`,
       };
+    }
+  }
+
+  /**
+   * Save the focused document with the application's standard Ctrl+S command.
+   */
+  public static async saveDocument(
+    target: WindowsAutomationTarget,
+    timeoutMs: number = 10000,
+    abortSignal?: AbortSignal
+  ): Promise<WindowsNativeResult> {
+    const focused = await this.focusWindow(target, timeoutMs, abortSignal);
+    if (focused.status !== 'success') return focused;
+
+    try {
+      await this.executePowerShellScript(`
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait('^s')
+Start-Sleep -Milliseconds 250
+`, timeoutMs, abortSignal);
+      return { status: 'success', output: { shortcut: 'CTRL+S' }, details: 'Document save command sent to the focused window.' };
+    } catch (err: any) {
+      return { status: 'native_api_error', output: null, error: `Failed to save document: ${err.message}` };
     }
   }
 

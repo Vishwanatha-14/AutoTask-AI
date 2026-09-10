@@ -10,6 +10,21 @@ export interface AgentStatus {
   events_captured_count: number;
   detected_workflows_count: number;
   approved_workflows_count: number;
+  executions_completed_count: number;
+  executions_failed_count: number;
+}
+
+export interface OperationalMetrics {
+  automations_run: number;
+  tasks_completed: number;
+  errors_caught: number;
+  success_rate: number | null;
+  hours_saved: number | null;
+  hours_saved_tracked: boolean;
+  events_captured: number;
+  workflows_detected: number;
+  approved_workflows: number;
+  executions_by_day: Array<{ date: string; automations: number; completed: number; failed: number }>;
 }
 
 export interface WorkflowStep {
@@ -70,6 +85,12 @@ export const agentApi = {
     return res.json();
   },
 
+  async getMetrics(): Promise<OperationalMetrics> {
+    const res = await fetch(`${API_BASE}/metrics`);
+    if (!res.ok) throw new Error('Failed to fetch operational metrics');
+    return res.json();
+  },
+
   async startObservation(): Promise<{ status: string; state: string }> {
     const res = await fetch(`${API_BASE}/start`, { method: 'POST' });
     if (!res.ok) throw new Error('Failed to start observation');
@@ -101,6 +122,22 @@ export const agentApi = {
     return res.json();
   },
 
+  async createWorkflowFromInstruction(instruction: string): Promise<Workflow> {
+    const res = await fetch(`${API_BASE}/workflows/from-instruction`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to create workflow' }));
+      const error = new Error(err.detail || 'Failed to create workflow') as Error & { code?: string; status?: number };
+      error.code = err.code;
+      error.status = res.status;
+      throw error;
+    }
+    return res.json();
+  },
+
   async mineWorkflows(): Promise<Workflow[]> {
     const res = await fetch(`${API_BASE}/mine-workflows`, { method: 'POST' });
     if (!res.ok) throw new Error('Failed to mine workflows');
@@ -125,11 +162,21 @@ export const agentApi = {
     return res.json();
   },
 
+  async deleteWorkflow(id: string): Promise<{ status: string; workflow_id: string; deleted_trigger_ids: string[] }> {
+    const res = await fetch(`${API_BASE}/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Unable to remove workflow. Please try again.' }));
+      throw new Error(err.detail || 'Unable to remove workflow. Please try again.');
+    }
+    return res.json();
+  },
+
   async executeWorkflow(id: string): Promise<{ status: string; message: string; execution_id?: string; workflow_id: string; execution_status?: string; results?: any[] }> {
     const res = await fetch(`${API_BASE}/workflows/${id}/execute`, { method: 'POST' });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: 'Failed to execute workflow' }));
-      throw new Error(err.detail || 'Failed to execute workflow');
+      const stepError = err.error?.message ? ` ${err.error.message}` : '';
+      throw new Error(err.detail || err.message || `Failed to execute workflow.${stepError}`);
     }
     return res.json();
   },

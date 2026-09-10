@@ -29,6 +29,23 @@ export interface WorkflowExecutionRecord {
   executed_at: string;
 }
 
+function extractSavedMinutes(serializedResults: string | null): number {
+  if (!serializedResults) return 0;
+  try {
+    const value = JSON.parse(serializedResults);
+    const visit = (entry: any): number => {
+      if (!entry || typeof entry !== 'object') return 0;
+      let minutes = Number(entry.time_saved_minutes ?? entry.timeSavedMinutes ?? 0);
+      if (!Number.isFinite(minutes) || minutes < 0) minutes = 0;
+      for (const child of Object.values(entry)) minutes += visit(child);
+      return minutes;
+    };
+    return visit(value);
+  } catch {
+    return 0;
+  }
+}
+
 export class SQLiteStorage {
   private db: DatabaseSync;
   private dbPath: string;
@@ -224,6 +241,27 @@ export class SQLiteStorage {
     const stmt = this.db.prepare('UPDATE workflows SET approval_status = ?, updated_at = ? WHERE id = ?');
     const info: any = stmt.run(status, new Date().toISOString(), id);
     return info.changes > 0;
+  }
+
+  public deleteWorkflow(id: string): { deleted: boolean; triggerIds: string[] } {
+    const workflow = this.db.prepare('SELECT id FROM workflows WHERE id = ?').get(id) as any;
+    if (!workflow) return { deleted: false, triggerIds: [] };
+
+    const triggerRows: any[] = this.db.prepare('SELECT id FROM triggers WHERE workflow_id = ?').all(id);
+    const triggerIds = triggerRows.map((row) => String(row.id));
+
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('DELETE FROM triggers WHERE workflow_id = ?').run(id);
+      this.db.prepare('DELETE FROM workflow_executions WHERE workflow_id = ?').run(id);
+      this.db.prepare('DELETE FROM workflows WHERE id = ?').run(id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+
+    return { deleted: true, triggerIds };
   }
 
   public getWorkflowCount(status?: string): number {
@@ -481,6 +519,53 @@ export class SQLiteStorage {
       results: r.results_json ? JSON.parse(r.results_json) : undefined,
       executed_at: r.executed_at,
     }));
+  }
+
+  public getExecutionMetrics(): {
+    total: number;
+    completed: number;
+    failed: number;
+    totalDurationMs: number;
+    trackedSavedMinutes: number;
+    byDay: Record<string, { total: number; completed: number; failed: number; savedMinutes: number }>;
+  } {
+    const stmt = this.db.prepare(`
+      SELECT execution_status, total_duration_ms, results_json, executed_at
+      FROM workflow_executions
+      ORDER BY executed_at ASC
+    `);
+    const rows: any[] = stmt.all();
+    const byDay: Record<string, { total: number; completed: number; failed: number; savedMinutes: number }> = {};
+    let completed = 0;
+    let failed = 0;
+    let totalDurationMs = 0;
+    let trackedSavedMinutes = 0;
+
+    for (const row of rows) {
+      const status = String(row.execution_status || '').toLowerCase();
+      const day = String(row.executed_at || '').slice(0, 10);
+      if (!byDay[day]) byDay[day] = { total: 0, completed: 0, failed: 0, savedMinutes: 0 };
+      byDay[day].total += 1;
+      if (status === 'success' || status === 'completed') {
+        completed += 1;
+        byDay[day].completed += 1;
+      } else {
+        failed += 1;
+        byDay[day].failed += 1;
+      }
+      totalDurationMs += Number(row.total_duration_ms || 0);
+      const savedMinutes = extractSavedMinutes(row.results_json);
+      trackedSavedMinutes += savedMinutes;
+      byDay[day].savedMinutes += savedMinutes;
+    }
+
+    return { total: rows.length, completed, failed, totalDurationMs, trackedSavedMinutes, byDay };
+  }
+
+  public removeDemoSeedData(): void {
+    this.db.prepare("DELETE FROM semantic_events WHERE id IN ('evt-001', 'evt-002', 'evt-003', 'evt-004', 'evt-005')").run();
+    this.db.prepare("DELETE FROM audit_logs WHERE id IN ('audit-001', 'audit-002', 'audit-003', 'audit-004')").run();
+    this.db.prepare("DELETE FROM workflows WHERE id IN ('wf-sales-sync', 'wf-invoice-aggr', 'wf-expense-scanner', 'wf-browser-lead-gen')").run();
   }
 
   // --- Settings & State ---

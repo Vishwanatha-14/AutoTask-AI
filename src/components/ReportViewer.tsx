@@ -11,13 +11,9 @@ export function ReportViewer() {
   const handleGenerate = async () => {
     setLoading(true);
     try {
-      const status = await agentApi.getStatus().catch(() => null);
-      const stats = {
-        totalTasks: status ? status.events_captured_count * 8 + 128 : 1284,
-        successRate: '98.2%',
-        hoursSaved: status ? Number((status.approved_workflows_count * 14.5 + 13.5).toFixed(1)) : 42.5,
-        topWorkflow: 'Sales Data Sync to CRM'
-      };
+      const metrics = await agentApi.getMetrics();
+      const logs = await agentApi.getAuditLogs();
+      const stats = { metrics, logs };
       const result = await generateWeeklyReport(stats);
       setReport(result);
     } catch (err) {

@@ -1,7 +1,7 @@
 import { agentApi } from "./agentApi";
 
-export async function analyzeActivity(logs: any[]): Promise<string> {
-  const res = await agentApi.generateReport({ logs });
+export async function analyzeActivity(logs: any[], metrics?: any): Promise<string> {
+  const res = await agentApi.generateReport({ logs, metrics });
   return res || "No insights available at this time.";
 }
 

@@ -25,6 +25,13 @@ import {
   SimulationObserver,
   IObservationProvider,
 } from './src/engine';
+import {
+  WorkflowPlanError,
+  parsePlannerResponse,
+  planOfflineInstruction,
+  validatePlan,
+  PlannedStep,
+} from './src/engine/planner/workflowPlanner';
 import { SQLiteStorage } from './src/db/sqliteStorage';
 import { localAuth } from './src/server/localAuth';
 
@@ -53,6 +60,8 @@ interface AgentStatus {
   events_captured_count: number;
   detected_workflows_count: number;
   approved_workflows_count: number;
+  executions_completed_count: number;
+  executions_failed_count: number;
 }
 
 interface WorkflowStep {
@@ -300,13 +309,13 @@ const defaultWorkflows: Workflow[] = [
   },
 ];
 
-if (storage.getWorkflowCount() === 0) {
+if (process.env.AUTOTASK_SEED_DEMO === 'true' && storage.getWorkflowCount() === 0) {
   for (const wf of defaultWorkflows) {
     storage.saveWorkflow(wf);
   }
 }
 
-if (storage.getAuditLogs().length === 0) {
+if (process.env.AUTOTASK_SEED_DEMO === 'true' && storage.getAuditLogs().length === 0) {
   const initialLogs: AuditLog[] = [
     {
       id: 'audit-001',
@@ -346,7 +355,7 @@ if (storage.getAuditLogs().length === 0) {
   }
 }
 
-if (storage.getSemanticEventCount() === 0) {
+if (process.env.AUTOTASK_SEED_DEMO === 'true' && storage.getSemanticEventCount() === 0) {
   const initialEvents: SemanticEvent[] = [
     {
       id: 'evt-001',
@@ -414,6 +423,8 @@ if (storage.getSemanticEventCount() === 0) {
   }
 }
 
+storage.removeDemoSeedData();
+
 const sampleApplications = [
   { app: 'EXCEL.EXE', title: 'Q3_Operations_Financials.xlsx - Microsoft Excel', actions: ['edit_cell', 'apply_formula', 'save_workbook'] },
   { app: 'chrome.exe', title: 'Salesforce Enterprise CRM - Leads Dashboard', actions: ['click_button', 'fill_input', 'export_csv'] },
@@ -433,6 +444,7 @@ const defaultPrivacySettings = {
 let privacySettings = storage.getSetting('privacy_settings', defaultPrivacySettings);
 
 function getAgentStatus(): AgentStatus {
+  const executionMetrics = storage.getExecutionMetrics();
   return {
     state: agentState.state,
     emergency_stop: agentState.emergency_stop,
@@ -441,6 +453,32 @@ function getAgentStatus(): AgentStatus {
     events_captured_count: storage.getSemanticEventCount(),
     detected_workflows_count: storage.getWorkflowCount(),
     approved_workflows_count: storage.getWorkflowCount('approved'),
+    executions_completed_count: executionMetrics.completed,
+    executions_failed_count: executionMetrics.failed,
+  };
+}
+
+function getOperationalMetrics() {
+  const executionMetrics = storage.getExecutionMetrics();
+  const executionsByDay = Object.entries(executionMetrics.byDay).map(([date, values]) => ({
+    date,
+    automations: values.total,
+    completed: values.completed,
+    failed: values.failed,
+    saved_hours: values.savedMinutes / 60,
+  }));
+
+  return {
+    automations_run: executionMetrics.total,
+    tasks_completed: executionMetrics.completed,
+    errors_caught: executionMetrics.failed,
+    success_rate: executionMetrics.total === 0 ? null : (executionMetrics.completed / executionMetrics.total) * 100,
+    hours_saved: executionMetrics.trackedSavedMinutes > 0 ? executionMetrics.trackedSavedMinutes / 60 : null,
+    hours_saved_tracked: executionMetrics.trackedSavedMinutes > 0,
+    events_captured: storage.getSemanticEventCount(),
+    workflows_detected: storage.getWorkflowCount(),
+    approved_workflows: storage.getWorkflowCount('approved'),
+    executions_by_day: executionsByDay,
   };
 }
 
@@ -658,6 +696,10 @@ app.get('/api/agent/status', (req, res) => {
   res.json(getAgentStatus());
 });
 
+app.get('/api/agent/metrics', (req, res) => {
+  res.json(getOperationalMetrics());
+});
+
 app.post(['/api/agent/start', '/api/agent/observation/start'], async (req, res) => {
   if (agentState.emergency_stop) {
     return res.status(400).json({
@@ -795,6 +837,116 @@ app.get('/api/agent/workflows/:id', (req, res) => {
     return res.status(404).json({ detail: `Workflow ${req.params.id} not found` });
   }
   res.json(wf);
+});
+
+app.delete('/api/agent/workflows/:id', (req, res) => {
+  const workflowId = req.params.id;
+  if (!/^[A-Za-z0-9._:-]{1,200}$/.test(workflowId)) {
+    return res.status(400).json({ detail: 'Invalid workflow ID.' });
+  }
+  if (agentState.active_workflow_id === workflowId) {
+    return res.status(409).json({ detail: 'Unable to remove a workflow while it is executing.' });
+  }
+  if (!storage.getWorkflowById(workflowId)) {
+    return res.status(404).json({ detail: 'Workflow not found.' });
+  }
+
+  try {
+    const result = storage.deleteWorkflow(workflowId);
+    for (const triggerId of result.triggerIds) {
+      triggerStore.deleteTrigger(triggerId);
+    }
+
+    storage.saveAuditLog({
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_REMOVED',
+      actor: 'USER_OPERATOR',
+      details: `Workflow '${workflowId}' was permanently removed with ${result.triggerIds.length} dependent trigger(s).`,
+      severity: 'info',
+    });
+    broadcast('WORKFLOW_REMOVED', { workflow_id: workflowId, trigger_ids: result.triggerIds });
+    return res.json({ status: 'ok', workflow_id: workflowId, deleted_trigger_ids: result.triggerIds });
+  } catch (error: any) {
+    console.error('Failed to remove workflow:', error);
+    return res.status(500).json({ detail: 'Unable to remove workflow. Please try again.' });
+  }
+});
+
+function createWorkflowFromSteps(instruction: string, steps: PlannedStep[], name?: string): Workflow {
+  const workflowId = `wf-authored-${Date.now()}`;
+  const normalizedSteps = validatePlan(steps).map((step, index) => ({
+    id: `${workflowId}-${index + 1}`,
+    workflow_id: workflowId,
+    step_order: index + 1,
+    action_name: String(step.action_name || '').trim(),
+    target_element: String(step.target_element || step.action_name || 'Desktop target'),
+    parameters: step.parameters && typeof step.parameters === 'object' ? step.parameters : {},
+    expected_result: String(step.expected_result || 'Step completed successfully'),
+    verification_type: String(step.verification_type || 'schema_validation'),
+    timeout_sec: Number(step.timeout_sec || 15),
+  }));
+
+  return {
+    id: workflowId,
+    name: name || `User workflow: ${instruction.slice(0, 50)}`,
+    intent: instruction,
+    frequency: 1,
+    success_rate: 1,
+    confidence_score: 1,
+    risk_level: 'low',
+    approval_status: 'pending',
+    trigger_type: 'user_authored',
+    trigger_config: {},
+    created_at: new Date().toISOString(),
+    steps: normalizedSteps,
+  };
+}
+
+app.post('/api/agent/workflows/from-instruction', async (req, res) => {
+  const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction.trim() : '';
+  if (!instruction || instruction.length > 1000) return res.status(400).json({ detail: 'Enter an instruction between 1 and 1000 characters.' });
+
+  let workflow: Workflow;
+  try {
+    let plan: PlannedStep[];
+    try {
+      plan = planOfflineInstruction(instruction);
+    } catch (offlineError) {
+      if (!(offlineError instanceof WorkflowPlanError) || offlineError.code === 'UNSAFE_REQUEST') throw offlineError;
+      const client = getGeminiClient();
+      if (!client) {
+        throw new WorkflowPlanError('AI_UNAVAILABLE', 'AI planning is temporarily unavailable. Check your Gemini configuration.');
+      }
+      const response = await client.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: `Convert this desktop automation request into JSON only. Use only safe registered actions: ${ActionRegistry.listActionNames().join(', ')}. Never use shell commands, scripts, arbitrary executable paths, credential access, destructive filesystem actions, registry changes, security bypasses, or privilege escalation. Each step must contain action_name, target_element, parameters, verification_type, timeout_sec. Request:${AIPromptBoundary.wrapUntrustedContent(instruction)}`,
+        config: { responseMimeType: 'application/json' },
+      });
+      plan = parsePlannerResponse(response.text || '');
+    }
+
+    const boundaryResult = AIPromptBoundary.validateGeneratedPlan({ steps: plan }, securityPolicyEngine);
+    if (!boundaryResult.valid || !boundaryResult.sanitizedWorkflow) {
+      throw new WorkflowPlanError('UNSAFE_REQUEST', boundaryResult.securityDecision.message);
+    }
+    plan = boundaryResult.sanitizedWorkflow.steps as PlannedStep[];
+
+    workflow = createWorkflowFromSteps(instruction, plan);
+    const workflowSecurity = securityPolicyEngine.evaluateWorkflowDefinition(workflow as any);
+    if (!workflowSecurity.allowed) {
+      throw new WorkflowPlanError('UNSAFE_REQUEST', workflowSecurity.message);
+    }
+  } catch (err: any) {
+    const code = err instanceof WorkflowPlanError ? err.code : 'MALFORMED_PLAN';
+    const status = code === 'AI_UNAVAILABLE' ? 503 : code === 'UNSAFE_REQUEST' ? 403 : 400;
+    return res.status(status).json({ code, detail: err.message || 'Could not create a safe executable workflow.' });
+  }
+
+  storage.saveWorkflow(workflow);
+  storage.saveAuditLog({ id: `audit-${Date.now()}`, timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19), event_type: 'WORKFLOW_AUTHORED', actor: 'USER_OPERATOR', details: `User authored workflow '${workflow.name}' and it is awaiting approval.`, severity: 'info' });
+  broadcast('WORKFLOW_DETECTED', workflow);
+  res.status(201).json(workflow);
 });
 
 app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) => {
@@ -1312,12 +1464,7 @@ app.put('/api/agent/settings', (req, res) => {
 
 // 8. AI Intelligence Report Generation
 app.post('/api/agent/report', async (req, res) => {
-  const statsData = req.body || {
-    totalTasks: 1284,
-    successRate: '98.2%',
-    hoursSaved: 42.5,
-    topWorkflow: 'Sales Data Sync',
-  };
+  const statsData = req.body || {};
 
   const client = getGeminiClient();
   if (client) {
@@ -1349,30 +1496,28 @@ Provide a concise, professional markdown Intelligence Briefing report with:
   }
 
   // Fallback high-quality structured briefing report
+  const metrics = statsData.metrics || {};
   const fallbackReport = `# Operational Intelligence Briefing
 
 ## Executive Summary
-- **Total Automated Tasks**: ${statsData.totalTasks || 1284}
-- **System Execution Reliability**: ${statsData.successRate || '98.2%'}
-- **Estimated Direct Hours Saved**: ${statsData.hoursSaved || 42.5} hrs
-- **Top Vector of Repetition**: ${statsData.topWorkflow || 'Sales Data Sync to CRM'}
+- **Automations Run**: ${metrics.automations_run ?? 0}
+- **Tasks Completed**: ${metrics.tasks_completed ?? 0}
+- **Execution Reliability**: ${metrics.success_rate === null || metrics.success_rate === undefined ? 'Not available until an execution is recorded' : `${Number(metrics.success_rate).toFixed(1)}%`}
+- **Tracked Hours Saved**: ${metrics.hours_saved === null || metrics.hours_saved === undefined ? 'Not tracked by the current execution records' : `${metrics.hours_saved} hrs`}
 
 ---
 
 ## 1. Productivity & ROI Breakdown
-Automated desktop sequences have eliminated routine friction across multiple operational verticals:
-* **Spreadsheet Operations**: Cell batching and formula reconciliation reduced human review cycles by **76%**.
-* **CRM Ingestion**: Automated record mapping directly into Salesforce avoided manual data entry errors.
-* **Email & Invoicing**: Structured attachment scanning reliably extracted **99.1%** of vendor metadata.
+Recorded executions and observation events are the only sources used in this briefing. No savings estimate is produced without an explicit savings measurement.
 
 ## 2. Safety, Privacy & Guardrail Verification
-* **Zero Credential Exposure**: Passcode, authentication token, and credit card masks executed with 100% boundary compliance.
-* **Non-Destructive Execution**: All UI interactions operated strictly within designated software windows.
-* **Human-In-The-Loop Authorizations**: Medium and High risk workflows required explicit operator sign-off prior to runtime triggers.
+* **Audit Records**: ${Array.isArray(statsData.logs) ? statsData.logs.length : 0} records returned by the local audit store.
+* **Credential Handling**: Sensitive values remain subject to the configured privacy filters.
+* **Execution Authorization**: Workflow approval is required before runtime execution.
 
 ## 3. High-Value Automation Recommendations
-1. **Invoice Auto-Reconciliation**: Promote *Weekly Invoice Aggregation* from pending to approved status.
-2. **Scheduled Sync Cadence**: Transition manual lead pipeline sync to an automated cron trigger on Monday mornings.`;
+1. Review the recorded telemetry stream for repeated user actions.
+2. Record a baseline duration when measuring time saved so future ROI reporting is evidence-based.`;
 
   return res.json({ status: 'ok', report: fallbackReport });
 });

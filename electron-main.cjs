@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, Menu } = require('electron');
 const { fork } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -86,6 +86,7 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   try {
+    Menu.setApplicationMenu(null);
     startBackend();
     await createWindow();
   } catch (error) {

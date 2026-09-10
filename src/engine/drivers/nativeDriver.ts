@@ -77,6 +77,27 @@ export class NativeDriver implements IExecutionDriver {
           };
         }
 
+        case 'navigate_browser': {
+          const application = String(parameters.application || targetElement || '');
+          const url = String(parameters.url || '');
+          if (!/^https?:\/\//i.test(url) || /[\r\n\0;&|`$><!%^()]/.test(url)) {
+            return {
+              status: 'security_blocked',
+              output: null,
+              error: 'Browser navigation requires a valid HTTP or HTTPS URL.',
+              errorCategory: ExecutionErrorCategory.SECURITY_POLICY_VIOLATION,
+            };
+          }
+          const res = await WindowsAutomationBridge.launchApplication(application, [url], timeoutMs, abortSignal);
+          return {
+            status: res.status,
+            output: res.output,
+            error: res.error,
+            details: res.details,
+            errorCategory: res.status !== 'success' ? ExecutionErrorCategory.NATIVE_API_ERROR : undefined,
+          };
+        }
+
         case 'focus_window': {
           const target: WindowsAutomationTarget = {
             window_title: parameters.window_title || targetElement,
@@ -159,6 +180,22 @@ export class NativeDriver implements IExecutionDriver {
             timeoutMs,
             abortSignal
           );
+          return {
+            status: res.status,
+            output: res.output,
+            error: res.error,
+            details: res.details,
+            errorCategory: res.status !== 'success' ? ExecutionErrorCategory.NATIVE_API_ERROR : undefined,
+          };
+        }
+
+        case 'save_document': {
+          const target: WindowsAutomationTarget = {
+            window_title: parameters.window_title || targetElement,
+            process_name: parameters.process_name,
+            hwnd: parameters.hwnd,
+          };
+          const res = await WindowsAutomationBridge.saveDocument(target, timeoutMs, abortSignal);
           return {
             status: res.status,
             output: res.output,

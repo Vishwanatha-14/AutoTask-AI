@@ -35,6 +35,8 @@ export class AppAllowlist {
     ['chrome.exe', { executable: 'chrome.exe', name: 'Google Chrome', description: 'Chrome Web Browser' }],
     ['chrome', { executable: 'chrome.exe', name: 'Google Chrome', description: 'Chrome Web Browser' }],
     ['firefox.exe', { executable: 'firefox.exe', name: 'Mozilla Firefox', description: 'Firefox Web Browser' }],
+    ['brave.exe', { executable: 'brave.exe', name: 'Brave Browser', description: 'Brave Web Browser' }],
+    ['brave', { executable: 'brave.exe', name: 'Brave Browser', description: 'Brave Web Browser' }],
     
     // Windows Explorer (for opening target directory views)
     ['explorer.exe', { executable: 'explorer.exe', name: 'Windows Explorer', description: 'File Explorer' }],
@@ -70,6 +72,9 @@ export class AppAllowlist {
     'schtasks.exe',
     'sc.exe',
     'taskkill.exe',
+    'command prompt',
+    'powershell',
+    'windows powershell',
   ]);
 
   // Dangerous shell metacharacters for command injection defense
@@ -91,7 +96,14 @@ export class AppAllowlist {
       return false;
     }
 
-    return this.ALLOWED_APPS.has(baseName);
+    if (this.ALLOWED_APPS.has(baseName)) return true;
+
+    // Human-readable application names are resolved later from trusted Windows
+    // application sources. Raw paths and shell-like names are never accepted.
+    if (trimmed.includes('/') || trimmed.includes('\\')) return false;
+    if (!/^[a-z0-9][a-z0-9 ._-]{0,80}$/i.test(trimmed)) return false;
+    if (this.FORBIDDEN_EXECUTABLES.has(trimmed.toLowerCase())) return false;
+    return true;
   }
 
   /**

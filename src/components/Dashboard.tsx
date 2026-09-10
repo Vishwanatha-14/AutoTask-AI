@@ -15,31 +15,28 @@ import {
 import { motion } from 'motion/react';
 import { cn } from '@/lib/utils';
 import { analyzeActivity } from '@/services/geminiService';
-import { agentApi, AgentStatus } from '@/services/agentApi';
+import { agentApi, AgentStatus, OperationalMetrics } from '@/services/agentApi';
 
-const data = [
-  { name: 'Mon', tasks: 24, saved: 12 },
-  { name: 'Tue', tasks: 32, saved: 15 },
-  { name: 'Wed', tasks: 18, saved: 8 },
-  { name: 'Thu', tasks: 45, saved: 22 },
-  { name: 'Fri', tasks: 38, saved: 19 },
-  { name: 'Sat', tasks: 12, saved: 5 },
-  { name: 'Sun', tasks: 15, saved: 7 },
-];
+interface DashboardProps {
+  onReviewAutomations?: () => void;
+}
 
-export function Dashboard() {
+export function Dashboard({ onReviewAutomations }: DashboardProps) {
   const [recommendation, setRecommendation] = useState<string | null>(null);
   const [status, setStatus] = useState<AgentStatus | null>(null);
+  const [metrics, setMetrics] = useState<OperationalMetrics | null>(null);
 
   useEffect(() => {
     async function loadDashboardData() {
       try {
-        const [logs, st] = await Promise.all([
+        const [logs, st, operationalMetrics] = await Promise.all([
           agentApi.getAuditLogs().catch(() => []),
-          agentApi.getStatus().catch(() => null)
+          agentApi.getStatus().catch(() => null),
+          agentApi.getMetrics().catch(() => null),
         ]);
         if (st) setStatus(st);
-        const rec = await analyzeActivity(logs);
+        if (operationalMetrics) setMetrics(operationalMetrics);
+        const rec = await analyzeActivity(logs, operationalMetrics);
         setRecommendation(rec);
       } catch (err) {
         console.warn('Dashboard data fetch error:', err);
@@ -48,31 +45,41 @@ export function Dashboard() {
     loadDashboardData();
   }, []);
 
+  useEffect(() => {
+    const refreshMetrics = () => {
+      agentApi.getMetrics().then(setMetrics).catch((err) => {
+        console.warn('Dashboard metrics refresh error:', err);
+      });
+    };
+    const intervalId = window.setInterval(refreshMetrics, 5000);
+    return () => window.clearInterval(intervalId);
+  }, []);
+
   const stats = [
     { 
       label: 'Automations Run', 
-      value: status ? `${status.events_captured_count * 8 + 128}` : '1,284', 
+      value: metrics ? String(metrics.automations_run) : '—',
       icon: Zap, 
       color: 'text-amber-500', 
       bg: 'bg-amber-50' 
     },
     { 
       label: 'Tasks Completed', 
-      value: '98.2%', 
+      value: metrics?.success_rate === null || !metrics ? '—' : `${metrics.success_rate.toFixed(1)}%`,
       icon: CheckCircle2, 
       color: 'text-green-500', 
       bg: 'bg-green-50' 
     },
     { 
       label: 'Hours Saved', 
-      value: status ? `${(status.approved_workflows_count * 14.5 + 13.5).toFixed(1)}h` : '42.5h', 
+      value: metrics?.hours_saved === null || !metrics ? '—' : `${metrics.hours_saved.toFixed(1)}h`,
       icon: Clock, 
       color: 'text-blue-500', 
       bg: 'bg-blue-50' 
     },
     { 
       label: 'Errors Caught', 
-      value: status?.emergency_stop ? '1' : '0', 
+      value: metrics ? String(metrics.errors_caught) : '—',
       icon: AlertCircle, 
       color: 'text-red-500', 
       bg: 'bg-red-50' 
@@ -127,8 +134,11 @@ export function Dashboard() {
               </div>
             </div>
           </div>
-          <button className="flex items-center gap-3 px-8 py-4 bg-white text-bg-dark rounded-2xl text-[10px] font-black uppercase tracking-[0.2em] hover:bg-accent-blue hover:text-white transition-all shadow-xl shadow-black/20 shrink-0 relative z-10 group">
-            Automate This
+          <button
+            onClick={onReviewAutomations}
+            className="flex items-center gap-3 px-8 py-4 bg-white text-bg-dark rounded-2xl text-[10px] font-black uppercase tracking-[0.2em] hover:bg-accent-blue hover:text-white transition-all shadow-xl shadow-black/20 shrink-0 relative z-10 group"
+          >
+            Review Automations
             <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
           </button>
         </motion.div>
@@ -154,7 +164,7 @@ export function Dashboard() {
             </div>
             <div className="mt-6 pt-6 border-t border-white/5 flex items-center gap-2 text-xs font-bold text-green-400">
               <TrendingUp className="w-3 h-3" />
-              <span>+12% vs last week</span>
+              <span>{stat.label === 'Hours Saved' && metrics && !metrics.hours_saved_tracked ? 'Savings tracking unavailable' : 'Based on recorded activity'}</span>
             </div>
           </motion.div>
         ))}
@@ -174,7 +184,7 @@ export function Dashboard() {
           </div>
           <div className="h-[320px] w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={data}>
+              <AreaChart data={(metrics?.executions_by_day || []).slice(-7).map((item) => ({ name: item.date.slice(5), tasks: item.completed }))}>
                 <defs>
                   <linearGradient id="colorTasks" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="5%" stopColor="#00D1FF" stopOpacity={0.2}/>
@@ -212,17 +222,17 @@ export function Dashboard() {
         <div className="p-8 glass-panel rounded-[2rem]">
           <div className="flex items-center justify-between mb-8">
             <div>
-              <h3 className="text-xl font-bold text-white tracking-tight">Saved Resources</h3>
-              <p className="text-xs text-text-dim uppercase tracking-widest font-bold mt-1">Operational hours recovered</p>
+              <h3 className="text-xl font-bold text-white tracking-tight">Automations by Day</h3>
+              <p className="text-xs text-text-dim uppercase tracking-widest font-bold mt-1">Recorded executions</p>
             </div>
             <div className="flex items-center gap-2">
               <div className="w-3 h-3 bg-accent-blue rounded-sm neon-border-blue" />
-              <span className="text-[10px] font-black uppercase text-text-dim tracking-widest">Hours Saved</span>
+              <span className="text-[10px] font-black uppercase text-text-dim tracking-widest">Automations</span>
             </div>
           </div>
           <div className="h-[320px] w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={data}>
+              <BarChart data={(metrics?.executions_by_day || []).slice(-7).map((item) => ({ name: item.date.slice(5), saved: item.automations }))}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(255,255,255,0.03)" />
                 <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} />
                 <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: '#94A3B8', fontWeight: 700 }} />

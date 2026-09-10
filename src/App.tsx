@@ -31,7 +31,9 @@ export default function App() {
     active_workflow_id: null,
     events_captured_count: 0,
     detected_workflows_count: 0,
-    approved_workflows_count: 0
+    approved_workflows_count: 0,
+    executions_completed_count: 0,
+    executions_failed_count: 0
   });
   const [wsConnected, setWsConnected] = useState(agentWebSocket.getConnected());
 
@@ -115,7 +117,7 @@ export default function App() {
   const renderContent = () => {
     switch (activeTab) {
       case 'dashboard':
-        return <Dashboard />;
+        return <Dashboard onReviewAutomations={() => setActiveTab('workflows')} />;
       case 'workflows':
         return <WorkflowApprovalStudio />;
       case 'stream':
