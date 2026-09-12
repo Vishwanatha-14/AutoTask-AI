@@ -18,11 +18,11 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '@/lib/utils';
 
-// Natural-Language Workflow Creation is intentionally paused in the current UI.
-// Preserve the planner -> structured workflow -> Action Registry -> application
-// resolution -> security -> approval -> execution -> verification path for a
-// future release when intent interpretation is reliable enough for users.
-const WRITE_WORKFLOW_UI_ENABLED = false;
+// Natural-Language Workflow Creation UI. Requests flow through the
+// planner -> structured workflow -> Action Registry -> application
+// resolution -> security -> approval -> execution -> verification path,
+// and every created workflow still requires explicit approval.
+const WRITE_WORKFLOW_UI_ENABLED = true;
 
 export function WorkflowApprovalStudio() {
   const [workflows, setWorkflows] = useState<Workflow[]>([]);

@@ -25,6 +25,7 @@ import {
   TriggerEngineStatus,
   IClock,
 } from './types';
+import type { WorkflowExecutionSummary } from '../workflowRunner';
 import { SystemClock, ConditionEvaluator } from './conditionEvaluator';
 import { TriggerScheduler } from './scheduler';
 import { TriggerStore } from './triggerStore';
@@ -44,6 +45,12 @@ export interface TriggerEngineOptions {
   workflowLookup?: WorkflowLookupFn;
   controlState?: ExecutionControlState;
   onTelemetry?: (event: TriggerEngineTelemetryEvent) => void;
+  /**
+   * Optional learning hook: invoked with every completed trigger-dispatched
+   * execution summary (success or failure) so execution history can feed
+   * future decisions. Must never throw into dispatch; wrap in try/catch.
+   */
+  onExecutionComplete?: (summary: WorkflowExecutionSummary) => void;
   enablePeriodicTick?: boolean;
   tickIntervalMs?: number;
 }
@@ -55,6 +62,7 @@ export class TriggerEngine {
   private workflowLookup: WorkflowLookupFn;
   private controlState: ExecutionControlState;
   private onTelemetry?: (event: TriggerEngineTelemetryEvent) => void;
+  private onExecutionComplete?: (summary: WorkflowExecutionSummary) => void;
 
   private isRunning: boolean = false;
   private tickTimer: NodeJS.Timeout | null = null;
@@ -80,6 +88,7 @@ export class TriggerEngine {
       isPaused: () => false,
     };
     this.onTelemetry = options.onTelemetry;
+    this.onExecutionComplete = options.onExecutionComplete;
     this.tickIntervalMs = options.tickIntervalMs || 1000;
 
     if (options.enablePeriodicTick) {
@@ -441,6 +450,11 @@ export class TriggerEngine {
     // Execute via existing WorkflowRunner
     try {
       const summary = await this.workflowRunner.executeWorkflow(workflowForExecution, this.controlState);
+      try {
+        this.onExecutionComplete?.(summary);
+      } catch (err) {
+        console.error('[TriggerEngine] Learning hook error:', err);
+      }
       const remaining = Math.max(0, (this.activeRuns.get(trigger.workflow_id) || 1) - 1);
       if (remaining === 0) {
         this.activeRuns.delete(trigger.workflow_id);

@@ -1,8 +1,8 @@
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -20,10 +20,15 @@ import {
   PrivacyFilter,
   AIPromptBoundary,
   ActionRegistry,
+  ActionRiskLevel,
   ObservationEngineManager,
   WindowsDesktopObserver,
   SimulationObserver,
   IObservationProvider,
+  minePatterns,
+  patternToCandidate,
+  computeLearningUpdate,
+  shouldSuppressCandidate,
 } from './src/engine';
 import {
   WorkflowPlanError,
@@ -33,22 +38,75 @@ import {
   PlannedStep,
 } from './src/engine/planner/workflowPlanner';
 import { SQLiteStorage } from './src/db/sqliteStorage';
-import { localAuth } from './src/server/localAuth';
+import { localAuth, LocalAuthManager, SESSION_TTL_MS } from './src/server/localAuth';
+import { securityHeaders, isLoopbackBindAddress } from './src/server/httpHardening';
+import {
+  OBSERVATION_ENABLED_KEY,
+  isObservationEnabled,
+  setObservationEnabled,
+  applyObservationPreference,
+} from './src/server/observationPrefs';
 
 dotenv.config();
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 const PORT = Number(process.env.PORT || 3000);
+// Desktop security model: the API must remain bound to loopback.
+// See BIND_HOST guard before listen() and .env.example documentation.
 const BIND_HOST = process.env.BIND_HOST || '127.0.0.1';
+
+app.use(securityHeaders);
+
+// Origin/Host validation for every route (localhost desktop service;
+// malicious websites are rejected here, native clients omit Origin).
+app.use(localAuth.originHostGuard);
+
+// Gemini API key ownership (backend only — never exposed to the frontend).
+// Precedence: GEMINI_API_KEY environment variable, then the per-user stored
+// key under AUTOTASK_DATA_DIR. The stored file holds the raw key with
+// owner-only permissions; only masked representations ever leave the backend.
+function geminiKeyPath(): string {
+  const dir = process.env.AUTOTASK_DATA_DIR || path.join(process.cwd(), 'data');
+  return path.join(dir, '.gemini_key');
+}
+
+function readStoredGeminiKey(): string | null {
+  try {
+    const raw = fs.readFileSync(geminiKeyPath(), 'utf8').trim();
+    return raw.length >= 8 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function getGeminiKeySource(): 'environment' | 'stored' | null {
+  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length >= 8) {
+    return 'environment';
+  }
+  return readStoredGeminiKey() ? 'stored' : null;
+}
+
+function maskGeminiKey(key: string | null): string | null {
+  if (!key) {
+    return null;
+  }
+  return `••••••••${key.slice(-4)}`;
+}
 
 // Lazy initialize Gemini API client
 let genAIClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI | null {
-  if (!genAIClient && process.env.GEMINI_API_KEY) {
-    genAIClient = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  const key =
+    (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim()) || readStoredGeminiKey();
+  if (!genAIClient && key) {
+    genAIClient = new GoogleGenAI({ apiKey: key });
   }
   return genAIClient;
+}
+
+function resetGeminiClient(): void {
+  genAIClient = null;
 }
 
 // Interfaces
@@ -115,6 +173,31 @@ interface AuditLog {
 
 // Durable SQLite Storage Instance
 const storage = new SQLiteStorage(process.env.AUTOTASK_DB_PATH);
+
+// Security-gate audit sink: records ORIGIN_HOST_REJECTED / AUTH_REJECTED
+// with metadata only (never tokens, cookies, or header values). A short
+// per-key quiet window prevents audit-log flooding from repeated probes.
+const auditThrottle = new Map<string, number>();
+localAuth.setAuditSink(({ event, path, method, reason }) => {
+  try {
+    const key = `${event}|${method}|${path}`;
+    const now = Date.now();
+    if (now - (auditThrottle.get(key) || 0) < 10000) {
+      return;
+    }
+    auditThrottle.set(key, now);
+    storage.saveAuditLog({
+      id: `audit-${now}`,
+      timestamp: new Date(now).toISOString().replace('T', ' ').slice(0, 19),
+      event_type: event,
+      actor: 'SECURITY_GATE',
+      details: `${event}: ${method || '?'} ${path || '?'} (${reason || 'denied'})`,
+      severity: 'warning',
+    });
+  } catch {
+    // Audit must never break request handling.
+  }
+});
 
 // In-Memory Runtime Operational State
 const agentState = {
@@ -636,11 +719,84 @@ if (persistedTriggers.length === 0) {
   }
 }
 
+/**
+ * Learning feedback: recompute a workflow's success_rate / confidence_score /
+ * frequency from its stored execution history after every completed
+ * execution (manual or trigger-dispatched). Never throws into callers.
+ */
+function applyExecutionFeedback(workflowId: string): void {
+  try {
+    const wf = storage.getWorkflowById(workflowId);
+    if (!wf) {
+      return;
+    }
+    const executions = storage.getExecutionsByWorkflow(workflowId);
+    const total = executions.length;
+    if (total === 0) {
+      return;
+    }
+    const success = executions.filter((e) => e.execution_status === 'success').length;
+    const minedBase = Number(
+      (wf.trigger_config as any)?.mined_confidence ?? wf.confidence_score
+    );
+    const update = computeLearningUpdate(
+      minedBase,
+      { total, success },
+      {
+        success_rate: wf.success_rate,
+        confidence_score: wf.confidence_score,
+        frequency: wf.frequency,
+      }
+    );
+    if (!update.changed) {
+      return;
+    }
+    wf.success_rate = update.success_rate;
+    wf.confidence_score = update.confidence_score;
+    wf.frequency = update.frequency;
+    storage.saveWorkflow(wf);
+    // Unique id: audit ids are millisecond timestamps, and a trigger
+    // dispatch writes DISPATCHED/FAILED rows within the same millisecond —
+    // INSERT OR REPLACE would silently clobber this row on collision.
+    storage.saveAuditLog({
+      id: `audit-learn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_LEARNING_UPDATED',
+      actor: 'AUTOMATION_RUNNER',
+      details: `Workflow '${wf.name}' learning state updated from ${total} execution(s): success_rate ${(update.success_rate * 100).toFixed(1)}%, confidence ${(update.confidence_score * 100).toFixed(0)}%.`,
+      severity: 'info',
+    });
+  } catch (err) {
+    console.error('[Learning] Feedback update failed:', err);
+  }
+}
+
 const triggerEngine = new TriggerEngine({
   store: triggerStore,
   workflowRunner,
   workflowLookup: (id) => storage.getWorkflowById(id) as any,
   controlState,
+  onExecutionComplete: (summary) => {
+    // Trigger-dispatched executions bypass the manual execute route, so
+    // their records must be persisted here — otherwise feedback (and the
+    // audit trail) would only ever see manual runs.
+    try {
+      storage.saveExecution({
+        id: summary.execution_id,
+        workflow_id: summary.workflow_id,
+        execution_status: summary.status,
+        total_duration_ms: summary.total_duration_ms,
+        completed_steps: summary.completed_steps,
+        total_steps: summary.total_steps,
+        error: (summary as any).error,
+        results: summary.step_results,
+        executed_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.error('[Learning] Trigger execution record failed:', err);
+    }
+    applyExecutionFeedback(summary.workflow_id);
+  },
   onTelemetry: (telemetry) => {
     broadcast('TRIGGER_EVENT', telemetry);
     if (
@@ -667,8 +823,15 @@ const triggerEngine = new TriggerEngine({
 // REST API Routes
 
 // 1. Health check (public unauthenticated endpoint)
+// `instance` identifies the backend process that answered, so launchers
+// can distinguish their own backend from foreign port occupants.
 app.get(['/health', '/api/health'], (req, res) => {
-  res.json({ status: 'ok', app: 'AutoTask AI', version: '1.0.3' });
+  res.json({
+    status: 'ok',
+    app: 'AutoTask AI',
+    version: '1.0.3',
+    instance: process.env.AUTOTASK_INSTANCE_ID || null,
+  });
 });
 
 // 2. Local Session Handshake
@@ -679,7 +842,7 @@ app.get('/api/auth/session', (req, res) => {
     httpOnly: true,
     sameSite: 'lax',
     secure: false,
-    maxAge: 7 * 86400000,
+    maxAge: SESSION_TTL_MS,
   });
   res.json({
     status: 'ok',
@@ -708,6 +871,11 @@ app.post(['/api/agent/start', '/api/agent/observation/start'], async (req, res) 
   }
   agentState.state = 'observing';
   agentState.pause_learning = false;
+  // Persist user intent: observation resumes automatically on next startup.
+  setObservationEnabled(
+    (key, value) => storage.setSetting(key, value),
+    true
+  );
 
   try {
     // Start unified observation provider (Windows Desktop native or Simulation)
@@ -745,6 +913,11 @@ app.post(['/api/agent/start', '/api/agent/observation/start'], async (req, res) 
 app.post(['/api/agent/pause', '/api/agent/observation/pause'], async (req, res) => {
   agentState.state = 'paused';
   agentState.pause_learning = true;
+  // Persist user intent: a paused observer stays paused across restarts.
+  setObservationEnabled(
+    (key, value) => storage.setSetting(key, value),
+    false
+  );
 
   try {
     await activeObserver.stop();
@@ -775,6 +948,12 @@ app.post(['/api/agent/stop', '/api/agent/emergency-stop'], async (req, res) => {
   agentState.state = 'idle';
   agentState.emergency_stop = true;
   agentState.active_workflow_id = null;
+  // An explicit stop clears the persisted intent: the observer must not
+  // silently resume after an emergency stop and restart.
+  setObservationEnabled(
+    (key, value) => storage.setSetting(key, value),
+    false
+  );
 
   try {
     await activeObserver.stop();
@@ -873,8 +1052,13 @@ app.delete('/api/agent/workflows/:id', (req, res) => {
   }
 });
 
-function createWorkflowFromSteps(instruction: string, steps: PlannedStep[], name?: string): Workflow {
-  const workflowId = `wf-authored-${Date.now()}`;
+function createWorkflowFromSteps(
+  instruction: string,
+  steps: PlannedStep[],
+  name?: string,
+  options?: { idPrefix?: string; triggerType?: string }
+): Workflow {
+  const workflowId = `${options?.idPrefix || 'wf-authored'}-${Date.now()}`;
   const normalizedSteps = validatePlan(steps).map((step, index) => ({
     id: `${workflowId}-${index + 1}`,
     workflow_id: workflowId,
@@ -896,7 +1080,7 @@ function createWorkflowFromSteps(instruction: string, steps: PlannedStep[], name
     confidence_score: 1,
     risk_level: 'low',
     approval_status: 'pending',
-    trigger_type: 'user_authored',
+    trigger_type: options?.triggerType || 'user_authored',
     trigger_config: {},
     created_at: new Date().toISOString(),
     steps: normalizedSteps,
@@ -950,68 +1134,135 @@ app.post('/api/agent/workflows/from-instruction', async (req, res) => {
 });
 
 app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) => {
-  const miningCandidates = [
-    {
-      name: 'Google Sheets to Slack Notification',
-      intent: 'When new row is added in Operations tracker, format and post digest to #ops-team',
-      risk_level: 'low' as const,
-      steps: [
-        { action_name: 'watch_spreadsheet_change', target_element: 'Google Sheets / Ops Tracker', timeout_sec: 10 },
-        { action_name: 'format_markdown_summary', target_element: 'Summary Generator', timeout_sec: 5 },
-        { action_name: 'post_slack_webhook', target_element: 'Slack #ops-team', timeout_sec: 15 },
-      ],
-    },
-    {
-      name: 'Batch File Renamer & S3 Ingest',
-      intent: 'Standardize incoming scan file names with timestamp prefix and upload to cloud storage',
-      risk_level: 'medium' as const,
-      steps: [
-        { action_name: 'scan_local_folder', target_element: 'C:/Scans/Incoming', timeout_sec: 10 },
-        { action_name: 'apply_regex_rename', target_element: 'File System Driver', timeout_sec: 5 },
-        { action_name: 'sync_cloud_bucket', target_element: 'Secure Storage API', timeout_sec: 30 },
-      ],
-    },
-  ];
+  // Deterministic observation-driven mining: repeated sequences found in
+  // persisted semantic events become executable, registry-validated,
+  // pending-approval candidates. No randomness anywhere in this path.
+  const storedEvents = storage.getSemanticEvents(500);
+  const patterns = minePatterns(storedEvents as any);
 
-  const candidate = miningCandidates[Math.floor(Math.random() * miningCandidates.length)];
-  const newWf: Workflow = {
-    id: `wf-mined-${Date.now()}`,
-    name: candidate.name,
-    intent: candidate.intent,
-    frequency: Math.floor(Math.random() * 20) + 10,
-    success_rate: 0.95,
-    confidence_score: Number((0.85 + Math.random() * 0.12).toFixed(2)),
-    risk_level: candidate.risk_level,
-    approval_status: 'pending',
-    trigger_type: 'pattern_mined',
-    trigger_config: {},
-    created_at: new Date().toISOString(),
-    steps: candidate.steps.map((s, idx) => ({
-      id: `step-${Date.now()}-${idx + 1}`,
-      workflow_id: `wf-mined-${Date.now()}`,
-      step_order: idx + 1,
-      action_name: s.action_name,
-      target_element: s.target_element,
-      parameters: {},
-      expected_result: 'Step executed and output contract verified',
-      verification_type: 'schema_validation',
-      timeout_sec: s.timeout_sec,
-    })),
-  };
+  const knownSignatures = storage.getWorkflows().map((w) => ({
+    signature: (w.trigger_config as any)?.mined_signature as string | undefined,
+    approval_status: w.approval_status,
+    rejected_at: (w.trigger_config as any)?.rejected_at as string | undefined,
+  }));
 
-  storage.saveWorkflow(newWf);
+  let created = 0;
+  let suppressed = 0;
+  let unmappable = 0;
 
-  const log: AuditLog = {
-    id: `audit-${Date.now()}`,
-    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
-    event_type: 'WORKFLOW_MINED',
-    actor: 'PATTERN_MINER',
-    details: `Task mining discovered new workflow candidate '${newWf.name}' with ${(newWf.confidence_score * 100).toFixed(0)}% confidence.`,
-    severity: 'info',
-  };
-  storage.saveAuditLog(log);
+  for (const pattern of patterns) {
+    const suppression = shouldSuppressCandidate(pattern.signature, knownSignatures);
+    if (suppression.suppress) {
+      suppressed++;
+      continue;
+    }
 
-  broadcast('WORKFLOW_DETECTED', newWf);
+    const candidate = patternToCandidate(pattern);
+    if (candidate.steps.length === 0) {
+      unmappable++;
+      continue;
+    }
+
+    let workflow: Workflow;
+    try {
+      workflow = createWorkflowFromSteps(candidate.intent, candidate.steps as any, candidate.workflowName, {
+        idPrefix: 'wf-mined',
+        triggerType: 'pattern_mined',
+      });
+    } catch (err: any) {
+      // Registry/parameter validation failed: fail closed, never persist.
+      unmappable++;
+      continue;
+    }
+
+    workflow.frequency = pattern.frequency;
+    workflow.success_rate = 1;
+    workflow.confidence_score = pattern.confidence;
+    workflow.risk_level = workflow.steps.some(
+      (s) =>
+        ActionRegistry.get(s.action_name)?.riskLevel === ActionRiskLevel.MEDIUM ||
+        ActionRegistry.get(s.action_name)?.riskLevel === ActionRiskLevel.HIGH ||
+        ActionRegistry.get(s.action_name)?.riskLevel === ActionRiskLevel.CRITICAL
+    )
+      ? 'medium'
+      : 'low';
+    workflow.trigger_config = {
+      mined_signature: pattern.signature,
+      mined_confidence: pattern.confidence,
+      mined_occurrences: pattern.occurrences,
+    };
+
+    const workflowSecurity = securityPolicyEngine.evaluateWorkflowDefinition(workflow as any);
+    if (!workflowSecurity.allowed) {
+      const blockLog: AuditLog = {
+        id: `audit-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        event_type: 'SECURITY_POLICY_BLOCKED',
+        actor: 'PATTERN_MINER',
+        details: `Mined candidate '${workflow.name}' rejected by security policy: ${workflowSecurity.message}`,
+        severity: 'warning',
+      };
+      storage.saveAuditLog(blockLog);
+      unmappable++;
+      continue;
+    }
+
+    storage.saveWorkflow(workflow);
+    knownSignatures.push({
+      signature: pattern.signature,
+      approval_status: workflow.approval_status,
+      rejected_at: undefined,
+    });
+
+    // Derive and persist a trigger when the evidence supports one.
+    // Manual candidates (no safe trigger) remain pending/manual.
+    if (candidate.suggestedTrigger) {
+      try {
+        const triggerDef: TriggerDefinition = {
+          id: `tr-mined-${Date.now()}-${created}`,
+          workflow_id: workflow.id,
+          name: `Learned: ${workflow.name}`.slice(0, 100),
+          description: `Derived from ${pattern.occurrences} observed repetition(s) (${candidate.triggerDerivation}).`,
+          enabled: true,
+          cooldown_seconds: 300,
+          ...candidate.suggestedTrigger,
+        } as TriggerDefinition;
+        const validation = TriggerStore.validateTrigger(triggerDef);
+        if (validation.valid) {
+          const created2 = triggerStore.addTrigger(triggerDef);
+          storage.saveTrigger(created2);
+        }
+      } catch (err) {
+        console.error('[Mining] Trigger derivation failed safely:', err);
+      }
+    }
+
+    const log: AuditLog = {
+      id: `audit-${Date.now()}-${created}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_MINED',
+      actor: 'PATTERN_MINER',
+      details: `Task mining discovered '${workflow.name}' from ${pattern.occurrences} observed repetition(s) with ${(pattern.confidence * 100).toFixed(0)}% confidence; awaiting approval.`,
+      severity: 'info',
+    };
+    storage.saveAuditLog(log);
+
+    broadcast('WORKFLOW_DETECTED', workflow);
+    created++;
+  }
+
+  if (created === 0) {
+    const emptyLog: AuditLog = {
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'WORKFLOW_MINED',
+      actor: 'PATTERN_MINER',
+      details: `Mining pass over ${storedEvents.length} stored event(s): no new executable candidates (created 0, suppressed ${suppressed}, unmappable ${unmappable}).`,
+      severity: 'info',
+    };
+    storage.saveAuditLog(emptyLog);
+  }
+
   res.json(storage.getWorkflows());
 });
 
@@ -1044,6 +1295,21 @@ app.post('/api/agent/workflows/:id/reject', (req, res) => {
   }
 
   storage.updateWorkflowApproval(req.params.id, 'rejected');
+
+  // Stamp the rejection time on the workflow so future mining runs can
+  // suppress re-proposing recently rejected candidates.
+  try {
+    const rejected = storage.getWorkflowById(req.params.id);
+    if (rejected) {
+      rejected.trigger_config = {
+        ...(rejected.trigger_config || {}),
+        rejected_at: new Date().toISOString(),
+      };
+      storage.saveWorkflow(rejected);
+    }
+  } catch (err) {
+    console.error('[Mining] Failed to stamp rejection time:', err);
+  }
 
   const log: AuditLog = {
     id: `audit-${Date.now()}`,
@@ -1145,6 +1411,9 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
     results: summary.step_results,
     executed_at: new Date().toISOString(),
   });
+
+  // Learning feedback: execution history updates future confidence.
+  applyExecutionFeedback(wf.id);
 
   if (summary.status === 'success') {
     const completeLog: AuditLog = {
@@ -1323,7 +1592,10 @@ app.get(['/api/agent/semantic-events', '/api/agent/events'], (req, res) => {
 });
 
 app.post('/api/agent/events', (req, res) => {
-  const event = req.body;
+  // Same pattern as the observer path: sanitize before persistence,
+  // broadcast, or trigger dispatch so credentials/tokens never flow
+  // downstream raw.
+  const event = PrivacyFilter.sanitize(req.body);
   if (!event || !event.application) {
     return res.status(400).json({ detail: 'Invalid event payload' });
   }
@@ -1367,6 +1639,66 @@ app.get('/api/agent/privacy-settings', (req, res) => {
   res.json(privacySettings);
 });
 
+// 7b. Gemini AI key onboarding (backend-owned storage).
+// The full key is never returned, logged, or sent to the frontend.
+app.get('/api/agent/ai/status', (req, res) => {
+  const source = getGeminiKeySource();
+  const key =
+    (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim()) || readStoredGeminiKey();
+  res.json({
+    configured: source !== null,
+    source,
+    masked: maskGeminiKey(key),
+    fallback: 'AI features degrade to local fallback when no key is configured.',
+  });
+});
+
+app.post('/api/agent/ai/key', (req, res) => {
+  const candidate = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  if (!candidate || candidate.length < 8 || candidate.length > 500 || /\s/.test(candidate)) {
+    return res.status(400).json({ detail: 'Provide a valid Gemini API key (8-500 non-whitespace characters).' });
+  }
+  try {
+    const dir = process.env.AUTOTASK_DATA_DIR || path.join(process.cwd(), 'data');
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(geminiKeyPath(), candidate, { mode: 0o600, encoding: 'utf8' });
+  } catch (err: any) {
+    return res.status(500).json({ detail: 'Unable to store the API key. Please try again.' });
+  }
+  resetGeminiClient();
+  storage.saveAuditLog({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'AI_KEY_CONFIGURED',
+    actor: 'USER_OPERATOR',
+    details: `Gemini API key stored (masked: ${maskGeminiKey(candidate)}).`,
+    severity: 'info',
+  });
+  res.json({ status: 'ok', message: 'Gemini API key stored.', masked: maskGeminiKey(candidate) });
+});
+
+app.delete('/api/agent/ai/key', (req, res) => {
+  try {
+    if (fs.existsSync(geminiKeyPath())) {
+      fs.unlinkSync(geminiKeyPath());
+    }
+  } catch (err: any) {
+    return res.status(500).json({ detail: 'Unable to remove the API key. Please try again.' });
+  }
+  resetGeminiClient();
+  storage.saveAuditLog({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'AI_KEY_REMOVED',
+    actor: 'USER_OPERATOR',
+    details: 'Stored Gemini API key removed; AI features use local fallback.',
+    severity: 'info',
+  });
+  res.json({ status: 'ok', message: 'Gemini API key removed.' });
+});
+
 // Phase 9: Security Policy & Sandboxing API
 app.get('/api/agent/security/status', (req, res) => {
   res.json(securityPolicyEngine.getStatusReport(agentState.emergency_stop));
@@ -1377,8 +1709,42 @@ app.get('/api/agent/security/policy', (req, res) => {
 });
 
 app.put('/api/agent/security/policy', (req, res) => {
+  // Strong authorization: loopback presence and session cookies are NOT
+  // sufficient for security-policy mutation. The local security secret is
+  // required on every request.
+  const authz = localAuth.authorizePolicyMutation(req);
+  if (!authz.authorized) {
+    storage.saveAuditLog({
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'POLICY_UPDATE_DENIED',
+      actor: 'SECURITY_GUARD',
+      details: `Rejected security policy mutation without the local security secret (${authz.reason}).`,
+      severity: 'warning',
+    });
+    return res.status(403).json({
+      error: 'POLICY_MUTATION_FORBIDDEN',
+      detail: authz.reason,
+    });
+  }
+
+  // getConfig() returns the live object: snapshot by value, otherwise
+  // before/after alias the same reference and downgrades are invisible.
+  const before = { ...securityPolicyEngine.getConfig() };
   if (req.body && typeof req.body === 'object') {
     securityPolicyEngine.updateConfig(req.body);
+  }
+  const after = { ...securityPolicyEngine.getConfig() };
+  const { downgrade, changedKeys } = LocalAuthManager.isPolicyDowngrade(before as any, after as any);
+  if (downgrade) {
+    storage.saveAuditLog({
+      id: `audit-${Date.now()}`,
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      event_type: 'POLICY_DOWNGRADED',
+      actor: 'SECURITY_GUARD',
+      details: `Security policy downgraded with local-secret authorization. Changed keys: ${changedKeys.join(', ') || 'none'}.`,
+      severity: 'critical',
+    });
   }
   res.json({
     status: 'ok',
@@ -1464,7 +1830,17 @@ app.put('/api/agent/settings', (req, res) => {
 
 // 8. AI Intelligence Report Generation
 app.post('/api/agent/report', async (req, res) => {
-  const statsData = req.body || {};
+  // Sanitize before any third-party processing: only redacted data may
+  // enter the Gemini prompt. Classification is audited without values.
+  const statsData = PrivacyFilter.prepareForGemini(req.body || {});
+  storage.saveAuditLog({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'GEMINI_PROMPT_SANITIZED',
+    actor: 'PRIVACY_FILTER',
+    details: `Report payload sanitized before Gemini processing (classification: ${PrivacyFilter.classify(req.body || {})}).`,
+    severity: 'info',
+  });
 
   const client = getGeminiClient();
   if (client) {
@@ -1524,7 +1900,17 @@ Recorded executions and observation events are the only sources used in this bri
 
 // 9. AI Workflow Planning
 app.post('/api/agent/plan', async (req, res) => {
-  const candidate = req.body;
+  // Sanitize before any third-party processing: only redacted data may
+  // enter the Gemini prompt.
+  const candidate = PrivacyFilter.prepareForGemini(req.body);
+  storage.saveAuditLog({
+    id: `audit-${Date.now()}`,
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'GEMINI_PROMPT_SANITIZED',
+    actor: 'PRIVACY_FILTER',
+    details: `Plan candidate sanitized before Gemini processing (classification: ${PrivacyFilter.classify(req.body)}).`,
+    severity: 'info',
+  });
   const client = getGeminiClient();
 
   if (client) {
@@ -1558,9 +1944,12 @@ Output a clean structured plan with step_order, action_name, target_element, ver
   });
 });
 
-// Setup Vite middleware or static serving
+// Setup Vite middleware (development only) or static serving (production).
+// Vite is dynamically imported so the production bundle never requires
+// build tooling at runtime.
 async function startApp() {
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1573,6 +1962,78 @@ async function startApp() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  // Resume persisted observation intent (Phase 1 autonomous loop). Runs
+  // after security/privacy initialization above, reuses the single
+  // ObservationEngineManager provider and the existing privacy-filtered
+  // event pipeline — no second observer, no alternate path. Fresh installs
+  // default to disabled (opt-in via the Start control, which persists).
+  try {
+    const enabled = isObservationEnabled((key, fallback) =>
+      storage.getSetting(key, fallback)
+    );
+    const alreadyRunning = activeObserver.getStatus()?.is_running === true;
+    const outcome = await applyObservationPreference({
+      enabled,
+      alreadyRunning,
+      starter: async () => {
+        agentState.state = 'observing';
+        agentState.pause_learning = false;
+        await activeObserver.start(
+          (event) => {
+            handleObservedSemanticEvent(event);
+          },
+          (err) => {
+            console.error('[ObservationEngine] Error during desktop observation:', err);
+          }
+        );
+      },
+    });
+    if (outcome === 'started') {
+      storage.saveAuditLog({
+        id: `audit-${Date.now()}`,
+        timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        event_type: 'OBSERVATION_RESUMED',
+        actor: 'SYSTEM',
+        details: `Observation resumed from persisted preference [Mode: ${activeObserver.mode}, Engine: ${activeObserver.engineName}].`,
+        severity: 'info',
+      });
+      broadcast('AGENT_STATUS_CHANGED', { state: agentState.state, emergency_stop: false });
+    } else if (outcome === 'failed') {
+      console.warn('[ObservationEngine] Autostart failed; observation remains idle.');
+    }
+  } catch (err: any) {
+    console.warn('[ObservationEngine] Autostart note:', err?.message || err);
+  }
+
+  // Desktop secure default: refuse to expose the local API on non-loopback
+  // interfaces in production. Loopback-only binding is a load-bearing
+  // assumption of the local authentication model.
+  const productionBind = process.env.NODE_ENV === 'production';
+  if (productionBind && !isLoopbackBindAddress(BIND_HOST)) {
+    console.error(
+      `[security] Refusing to start: BIND_HOST='${BIND_HOST}' is not loopback. ` +
+      `The desktop API must remain localhost-only (127.0.0.1).`
+    );
+    process.exit(1);
+  }
+
+  // A port conflict must never silently kill another process or start a
+  // second backend: exit with a distinct code the launcher recognizes.
+  // Attached to both the HTTP server and the WebSocket server, because the
+  // ws layer re-emits listen errors on its own instance.
+  const handleListenError = (err: any) => {
+    if (err && err.code === 'EADDRINUSE') {
+      console.error(
+        `[startup] Port ${PORT} on ${BIND_HOST} is already occupied by another process. Exiting without touching it.`
+      );
+      process.exit(2);
+    }
+    console.error(`[startup] Server error: ${err && err.message ? err.message : err}`);
+    process.exit(1);
+  };
+  server.on('error', handleListenError);
+  wss.on('error', handleListenError);
 
   server.listen(PORT, BIND_HOST, () => {
     console.log(`AutoTask AI Local Server running on http://${BIND_HOST}:${PORT}`);

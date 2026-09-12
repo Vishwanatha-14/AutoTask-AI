@@ -9,8 +9,13 @@ on:
 permissions:
   contents: read
 
+# Release source of truth: npm + package-lock.json.
+# Do NOT use Bun for the production release pipeline (bun.lock removed).
+
 jobs:
-  build-windows:
+  build-windows-arm64:
+    # Cross-arch packaging (win x64 host can emit the arm64 target);
+    # use an arm64 runner here if the organization provides one.
     runs-on: windows-latest
 
     steps:
@@ -21,18 +26,88 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: npm
 
-      - name: Install dependencies
-        run: npm install
+      - name: Deterministic install
+        run: npm ci
 
-      - name: Build and package installer
-        run: npm run package:win
+      - name: Type check
+        run: npm run lint
+
+      - name: Unit and security tests
+        # TZ pinned: the trigger-scheduler suite asserts wall-clock math
+        # that is otherwise host-timezone dependent (not a product defect).
+        env:
+          TZ: UTC
+        run: >
+          npx tsx test_natural_language_workflows.ts &&
+          npm run test:capabilities &&
+          npm test &&
+          npx tsx test_phase7_verification.ts &&
+          npx tsx test_phase8.ts &&
+          npx tsx test_phase9.ts &&
+          npx tsx test_phase10.ts &&
+          npx tsx test_stabilization.ts &&
+          npx tsx test_workflow_removal.ts &&
+          npx tsx test_security_origin.ts &&
+          npx tsx test_security_policy.ts &&
+          npx tsx test_security_privacy.ts &&
+          npx tsx test_security_hardening.ts
+
+      - name: Build and package ARM64 installer
+        run: npm run package:win-arm64
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify no source maps in package
+        shell: pwsh
+        run: |
+          if (Get-ChildItem release -Recurse -Include *.map -ErrorAction SilentlyContinue) {
+            throw 'Source maps found in release output'
+          }
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: AutoTask-AI-Windows
-          path: dist/*-Windows-Setup.exe
+          name: AutoTask-AI-Windows-arm64
+          path: release/*-Windows-arm64-Setup.exe
+          if-no-files-found: error
+
+  # Signed official release. Requires repository secrets (never commit values):
+  #   WIN_CSC_LINK          path or HTTPS URL to the Authenticode PFX certificate
+  #   WIN_CSC_KEY_PASSWORD  password for the PFX certificate
+  # Ordinary development/tag builds above stay unsigned. If the secrets are
+  # absent this job fails clearly instead of producing an unsigned "release".
+  release-signed-windows-arm64:
+    runs-on: windows-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Deterministic install
+        run: npm ci
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Build and package signed ARM64 installer
+        run: npm run package:win-arm64-signed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+
+      - name: Upload signed installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoTask-AI-Windows-arm64-signed
+          path: release/*-Windows-arm64-Setup.exe
           if-no-files-found: error

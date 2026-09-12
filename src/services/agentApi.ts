@@ -224,6 +224,31 @@ export const agentApi = {
     return res.json();
   },
 
+  async getAiStatus(): Promise<{ configured: boolean; source: string | null; masked: string | null; fallback: string }> {
+    const res = await fetch(`${API_BASE}/ai/status`);
+    if (!res.ok) throw new Error('Failed to fetch AI configuration status');
+    return res.json();
+  },
+
+  async setAiKey(key: string): Promise<{ status: string; message: string; masked: string }> {
+    const res = await fetch(`${API_BASE}/ai/key`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to store API key' }));
+      throw new Error(err.detail || 'Failed to store API key');
+    }
+    return res.json();
+  },
+
+  async removeAiKey(): Promise<{ status: string; message: string }> {
+    const res = await fetch(`${API_BASE}/ai/key`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('Failed to remove API key');
+    return res.json();
+  },
+
   // Trigger Engine (Phase 8) API
   async listTriggers(workflowId?: string, enabled?: boolean): Promise<any[]> {
     const params = new URLSearchParams();

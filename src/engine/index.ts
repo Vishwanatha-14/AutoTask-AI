@@ -23,3 +23,5 @@ export * from './observer';
 export * from './verification';
 export * from './recovery';
 export * from './planner/workflowPlanner';
+export * from './mining/patternMiner';
+export * from './mining/learningFeedback';

@@ -48,7 +48,7 @@ async function runStabilizationTestSuite() {
   console.log('--- SECTION 1: Version Consistency ---');
   {
     const pkgJson = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8'));
-    assert(pkgJson.version === '1.0.2', 'package.json version is set to 1.0.2');
+    assert(pkgJson.version === '1.0.3', 'package.json version is set to 1.0.3');
   }
 
   // ==========================================

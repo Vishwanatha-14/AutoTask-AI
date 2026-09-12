@@ -239,10 +239,17 @@ export class TriggerStore {
       if (ids) ids.forEach((id) => candidateIds.add(id));
     }
 
-    // 2. Triggers indexed by application
+    // 2. Triggers indexed by application. Uses the same substring
+    // semantics as the condition evaluator ('notepad' must match an event
+    // from 'notepad.exe'); otherwise application triggers whose leaf name
+    // differs textually from the observed process name never fire.
     if (application) {
-      const ids = this.applicationIndex.get(application.toLowerCase());
-      if (ids) ids.forEach((id) => candidateIds.add(id));
+      const appLower = application.toLowerCase();
+      this.applicationIndex.forEach((idsSet, appKey) => {
+        if (appKey === appLower || appKey.includes(appLower) || appLower.includes(appKey)) {
+          idsSet.forEach((id) => candidateIds.add(id));
+        }
+      });
     }
 
     // 3. Triggers indexed by file path

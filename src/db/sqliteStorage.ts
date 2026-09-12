@@ -224,9 +224,11 @@ export class SQLiteStorage {
       wf.id,
       wf.name,
       wf.intent,
-      wf.frequency || 1,
-      wf.success_rate || 1.0,
-      wf.confidence_score || 1.0,
+      // Nullish (not falsy) defaults: a learned success_rate of 0 must
+      // persist as 0 instead of being coerced back to 1.0.
+      wf.frequency ?? 1,
+      wf.success_rate ?? 1.0,
+      wf.confidence_score ?? 1.0,
       wf.risk_level || 'low',
       wf.approval_status || 'pending',
       wf.trigger_type || 'manual',
@@ -502,6 +504,25 @@ export class SQLiteStorage {
       record.results ? JSON.stringify(record.results) : null,
       record.executed_at || new Date().toISOString()
     );
+  }
+
+  public getExecutionsByWorkflow(workflowId: string): WorkflowExecutionRecord[] {
+    const stmt = this.db.prepare(
+      'SELECT * FROM workflow_executions WHERE workflow_id = ? ORDER BY executed_at ASC'
+    );
+    const rows: any[] = stmt.all(workflowId);
+
+    return rows.map((r) => ({
+      id: r.id,
+      workflow_id: r.workflow_id,
+      execution_status: r.execution_status,
+      total_duration_ms: Number(r.total_duration_ms),
+      completed_steps: Number(r.completed_steps),
+      total_steps: Number(r.total_steps),
+      error: r.error_json ? JSON.parse(r.error_json) : undefined,
+      results: r.results_json ? JSON.parse(r.results_json) : undefined,
+      executed_at: r.executed_at,
+    }));
   }
 
   public getExecutions(limit: number = 50): WorkflowExecutionRecord[] {

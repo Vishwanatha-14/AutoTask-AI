@@ -8,6 +8,10 @@ export default defineConfig(({mode}) => {
   return {
     plugins: [react(), tailwindcss()],
     define: {},
+    build: {
+      // Production packages must not ship source maps (server or client).
+      sourcemap: false,
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, './src'),
