@@ -52,6 +52,8 @@ export interface Workflow {
   trigger_config: Record<string, any>;
   created_at?: string;
   steps: WorkflowStep[];
+  /** Workflow inputs for ${workflow.inputs.*} variables (persisted). */
+  inputs?: Record<string, any>;
 }
 
 export interface SemanticEvent {

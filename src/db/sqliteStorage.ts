@@ -147,6 +147,15 @@ export class SQLiteStorage {
       CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_logs (timestamp DESC);
       CREATE INDEX IF NOT EXISTS idx_triggers_workflow ON triggers (workflow_id);
     `);
+
+    // Schema evolution: workflow inputs for parameterized mined workflows.
+    // Guarded so pre-existing databases migrate without data loss.
+    const workflowColumns: any[] = this.db
+      .prepare('PRAGMA table_info(workflows)')
+      .all();
+    if (!workflowColumns.some((c) => c.name === 'inputs_json')) {
+      this.db.exec(`ALTER TABLE workflows ADD COLUMN inputs_json TEXT DEFAULT '{}'`);
+    }
   }
 
   // --- Workflows ---
@@ -174,6 +183,7 @@ export class SQLiteStorage {
       trigger_config: JSON.parse(r.trigger_config_json || '{}'),
       created_at: r.created_at,
       steps: JSON.parse(r.steps_json || '[]'),
+      inputs: JSON.parse(r.inputs_json || '{}'),
     }));
   }
 
@@ -195,6 +205,7 @@ export class SQLiteStorage {
       trigger_config: JSON.parse(r.trigger_config_json || '{}'),
       created_at: r.created_at,
       steps: JSON.parse(r.steps_json || '[]'),
+      inputs: JSON.parse(r.inputs_json || '{}'),
     };
   }
 
@@ -204,8 +215,8 @@ export class SQLiteStorage {
       INSERT INTO workflows (
         id, name, intent, frequency, success_rate, confidence_score,
         risk_level, approval_status, trigger_type, trigger_config_json,
-        steps_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        inputs_json, steps_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         intent = excluded.intent,
@@ -216,6 +227,7 @@ export class SQLiteStorage {
         approval_status = excluded.approval_status,
         trigger_type = excluded.trigger_type,
         trigger_config_json = excluded.trigger_config_json,
+        inputs_json = excluded.inputs_json,
         steps_json = excluded.steps_json,
         updated_at = excluded.updated_at
     `);
@@ -224,8 +236,6 @@ export class SQLiteStorage {
       wf.id,
       wf.name,
       wf.intent,
-      // Nullish (not falsy) defaults: a learned success_rate of 0 must
-      // persist as 0 instead of being coerced back to 1.0.
       wf.frequency ?? 1,
       wf.success_rate ?? 1.0,
       wf.confidence_score ?? 1.0,
@@ -233,6 +243,7 @@ export class SQLiteStorage {
       wf.approval_status || 'pending',
       wf.trigger_type || 'manual',
       JSON.stringify(wf.trigger_config || {}),
+      JSON.stringify(wf.inputs || {}),
       JSON.stringify(wf.steps || []),
       wf.created_at || now,
       now

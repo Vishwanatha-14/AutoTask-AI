@@ -26,9 +26,16 @@ import {
   SimulationObserver,
   IObservationProvider,
   minePatterns,
+  mineGeneralizedPatterns,
   patternToCandidate,
+  generalizedToCandidate,
+  structuralSignatureOf,
   computeLearningUpdate,
   shouldSuppressCandidate,
+  summarizeExecutions,
+  isFailureSuppressed,
+  rankScore,
+  MinedCandidate,
 } from './src/engine';
 import {
   WorkflowPlanError,
@@ -147,6 +154,8 @@ interface Workflow {
   trigger_config: Record<string, any>;
   created_at?: string;
   steps: WorkflowStep[];
+  /** Workflow inputs for ${workflow.inputs.*} variables (persisted). */
+  inputs?: Record<string, any>;
 }
 
 interface SemanticEvent {
@@ -1056,7 +1065,7 @@ function createWorkflowFromSteps(
   instruction: string,
   steps: PlannedStep[],
   name?: string,
-  options?: { idPrefix?: string; triggerType?: string }
+  options?: { idPrefix?: string; triggerType?: string; inputs?: Record<string, any> }
 ): Workflow {
   const workflowId = `${options?.idPrefix || 'wf-authored'}-${Date.now()}`;
   const normalizedSteps = validatePlan(steps).map((step, index) => ({
@@ -1084,6 +1093,7 @@ function createWorkflowFromSteps(
     trigger_config: {},
     created_at: new Date().toISOString(),
     steps: normalizedSteps,
+    inputs: options?.inputs || {},
   };
 }
 
@@ -1138,7 +1148,66 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
   // persisted semantic events become executable, registry-validated,
   // pending-approval candidates. No randomness anywhere in this path.
   const storedEvents = storage.getSemanticEvents(500);
-  const patterns = minePatterns(storedEvents as any);
+  // Execution history feeds mining scores and ranking: signatures with
+  // successful runs rank higher, failing ones rank lower, repeated
+  // failures suppress rediscovery (learningFeedback consumers). Raw
+  // record lists are kept for full statistics (streaks, recency).
+  const executionHistory: Record<string, { total: number; success: number }> = {};
+  const executionRecordsBySig: Record<
+    string,
+    Array<{ execution_status: string; executed_at?: string }>
+  > = {};
+  try {
+    for (const wf of storage.getWorkflows()) {
+      const sig = (wf.trigger_config as any)?.mined_signature;
+      if (typeof sig !== 'string' || !sig) {
+        continue;
+      }
+      const execs = storage.getExecutionsByWorkflow(wf.id);
+      if (execs.length === 0) {
+        continue;
+      }
+      const entry = executionHistory[sig] || { total: 0, success: 0 };
+      entry.total += execs.length;
+      entry.success += execs.filter((e) => e.execution_status === 'success').length;
+      executionHistory[sig] = entry;
+      const records = executionRecordsBySig[sig] || [];
+      for (const e of execs) {
+        records.push({ execution_status: e.execution_status, executed_at: e.executed_at });
+      }
+      executionRecordsBySig[sig] = records;
+      // Generalized candidates score under structural signatures, so the
+      // same history must be visible there too.
+      const structSig = structuralSignatureOf(sig);
+      if (structSig !== sig) {
+        const structEntry = executionHistory[structSig] || { total: 0, success: 0 };
+        structEntry.total += execs.length;
+        structEntry.success += execs.filter((e) => e.execution_status === 'success').length;
+        executionHistory[structSig] = structEntry;
+        const structRecords = executionRecordsBySig[structSig] || [];
+        for (const e of execs) {
+          structRecords.push({ execution_status: e.execution_status, executed_at: e.executed_at });
+        }
+        executionRecordsBySig[structSig] = structRecords;
+      }
+    }
+  } catch (err) {
+    console.error('[Mining] Execution history aggregation failed:', err);
+  }
+
+  // Ranking helpers: statistics per signature, failure suppression, and
+  // deterministic rank ordering. Ranking changes creation order only —
+  // never approval, policy, or gates.
+  const rankNowMs = Date.now();
+  const statsFor = (signature: string) =>
+    summarizeExecutions(executionRecordsBySig[signature] || []);
+  const rankOf = (signature: string, confidence: number): number =>
+    rankScore({ confidence, stats: statsFor(signature), nowMs: rankNowMs });
+  const failureSuppressed = (signature: string): boolean =>
+    isFailureSuppressed(statsFor(signature));
+
+  const patterns = minePatterns(storedEvents as any, { executionHistory });
+  patterns.sort((a, b) => rankOf(b.signature, b.confidence) - rankOf(a.signature, a.confidence));
 
   const knownSignatures = storage.getWorkflows().map((w) => ({
     signature: (w.trigger_config as any)?.mined_signature as string | undefined,
@@ -1150,17 +1219,22 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
   let suppressed = 0;
   let unmappable = 0;
 
-  for (const pattern of patterns) {
-    const suppression = shouldSuppressCandidate(pattern.signature, knownSignatures);
-    if (suppression.suppress) {
-      suppressed++;
-      continue;
-    }
-
-    const candidate = patternToCandidate(pattern);
+  // Shared persistence path for exact and generalized candidates:
+  // validate → policy gate → persist workflow → persist trigger → audit.
+  // Approval always stays pending; mining never authorizes execution.
+  const persistMinedCandidate = (
+    signature: string,
+    occurrences: number,
+    confidence: number,
+    frequency: number,
+    candidate: Pick<
+      MinedCandidate,
+      'intent' | 'workflowName' | 'steps' | 'inputs' | 'suggestedTrigger' | 'triggerDerivation'
+    >
+  ): void => {
     if (candidate.steps.length === 0) {
       unmappable++;
-      continue;
+      return;
     }
 
     let workflow: Workflow;
@@ -1168,16 +1242,17 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
       workflow = createWorkflowFromSteps(candidate.intent, candidate.steps as any, candidate.workflowName, {
         idPrefix: 'wf-mined',
         triggerType: 'pattern_mined',
+        inputs: candidate.inputs,
       });
     } catch (err: any) {
       // Registry/parameter validation failed: fail closed, never persist.
       unmappable++;
-      continue;
+      return;
     }
 
-    workflow.frequency = pattern.frequency;
+    workflow.frequency = frequency;
     workflow.success_rate = 1;
-    workflow.confidence_score = pattern.confidence;
+    workflow.confidence_score = confidence;
     workflow.risk_level = workflow.steps.some(
       (s) =>
         ActionRegistry.get(s.action_name)?.riskLevel === ActionRiskLevel.MEDIUM ||
@@ -1187,9 +1262,10 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
       ? 'medium'
       : 'low';
     workflow.trigger_config = {
-      mined_signature: pattern.signature,
-      mined_confidence: pattern.confidence,
-      mined_occurrences: pattern.occurrences,
+      mined_signature: signature,
+      mined_confidence: confidence,
+      mined_occurrences: occurrences,
+      mined_rank_score: rankOf(signature, confidence),
     };
 
     const workflowSecurity = securityPolicyEngine.evaluateWorkflowDefinition(workflow as any);
@@ -1204,12 +1280,12 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
       };
       storage.saveAuditLog(blockLog);
       unmappable++;
-      continue;
+      return;
     }
 
     storage.saveWorkflow(workflow);
     knownSignatures.push({
-      signature: pattern.signature,
+      signature,
       approval_status: workflow.approval_status,
       rejected_at: undefined,
     });
@@ -1222,15 +1298,15 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
           id: `tr-mined-${Date.now()}-${created}`,
           workflow_id: workflow.id,
           name: `Learned: ${workflow.name}`.slice(0, 100),
-          description: `Derived from ${pattern.occurrences} observed repetition(s) (${candidate.triggerDerivation}).`,
+          description: `Derived from ${occurrences} observed repetition(s) (${candidate.triggerDerivation}).`,
           enabled: true,
           cooldown_seconds: 300,
           ...candidate.suggestedTrigger,
         } as TriggerDefinition;
         const validation = TriggerStore.validateTrigger(triggerDef);
         if (validation.valid) {
-          const created2 = triggerStore.addTrigger(triggerDef);
-          storage.saveTrigger(created2);
+          const createdTrigger = triggerStore.addTrigger(triggerDef);
+          storage.saveTrigger(createdTrigger);
         }
       } catch (err) {
         console.error('[Mining] Trigger derivation failed safely:', err);
@@ -1242,13 +1318,58 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_MINED',
       actor: 'PATTERN_MINER',
-      details: `Task mining discovered '${workflow.name}' from ${pattern.occurrences} observed repetition(s) with ${(pattern.confidence * 100).toFixed(0)}% confidence; awaiting approval.`,
+      details: `Task mining discovered '${workflow.name}' from ${occurrences} observed repetition(s) with ${(confidence * 100).toFixed(0)}% confidence; awaiting approval.`,
       severity: 'info',
     };
     storage.saveAuditLog(log);
 
     broadcast('WORKFLOW_DETECTED', workflow);
     created++;
+  };
+
+  for (const pattern of patterns) {
+    const suppression = shouldSuppressCandidate(pattern.signature, knownSignatures);
+    if (suppression.suppress) {
+      suppressed++;
+      continue;
+    }
+    if (failureSuppressed(pattern.signature)) {
+      suppressed++;
+      continue;
+    }
+
+    const candidate = patternToCandidate(pattern);
+    persistMinedCandidate(
+      pattern.signature,
+      pattern.occurrences,
+      pattern.confidence,
+      pattern.frequency,
+      candidate
+    );
+  }
+
+  // Generalized pass: same action structures with safely-varying values
+  // become parameterized candidates sharing the persistence path above.
+  const generalized = mineGeneralizedPatterns(storedEvents as any, { executionHistory });
+  generalized.sort((a, b) => rankOf(b.signature, b.confidence) - rankOf(a.signature, a.confidence));
+  for (const gpattern of generalized) {
+    const suppression = shouldSuppressCandidate(gpattern.signature, knownSignatures);
+    if (suppression.suppress) {
+      suppressed++;
+      continue;
+    }
+    if (failureSuppressed(gpattern.signature)) {
+      suppressed++;
+      continue;
+    }
+    const candidate = generalizedToCandidate(gpattern);
+    persistMinedCandidate(
+      gpattern.signature,
+      gpattern.occurrences,
+      gpattern.confidence,
+      gpattern.occurrences,
+      candidate
+    );
   }
 
   if (created === 0) {

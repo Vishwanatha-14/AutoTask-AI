@@ -7,7 +7,9 @@ import {
   patternToCandidate,
   deriveTrigger,
   normalizeApplicationName,
-  computePatternConfidence,
+  computeEvidenceScore,
+  scoreEvidence,
+  segmentInstances,
   type SemanticObservation,
 } from './src/engine/mining/patternMiner';
 import {
@@ -71,7 +73,11 @@ assert.ok(patterns.length >= 1, 'repeated routine detected');
 const top = patterns[0];
 assert.equal(top.occurrences, 3, 'three non-overlapping occurrences');
 assert.equal(top.distinctDays, 3, 'three distinct days');
-assert.equal(top.confidence, 0.9, 'confidence follows documented formula');
+assert.equal(top.confidence, 0.87, 'confidence follows documented evidence formula');
+assert.equal(top.distinctInstances, 3, 'occurrences spread across instances');
+assert.equal(top.orderConsistency, 1, 'no conflicting order observed');
+assert.equal(top.temporalConsistency, 1, 'identical start times are fully regular');
+assert.equal(top.contextConsistency, 1, 'identical window titles agree');
 assert.equal(top.frequency, 3, 'frequency equals occurrence count');
 assert.deepEqual(
   top.sequence.map((e) => e.action_type),
@@ -136,10 +142,53 @@ assert.ok(
   'same-app repetition detected independently'
 );
 
-// Confidence formula spot checks.
-assert.equal(computePatternConfidence(2, 1), 0.65, 'two same-day repetitions');
-assert.equal(computePatternConfidence(1, 1), 0.5, 'single occurrence floor');
-assert.ok(computePatternConfidence(100, 30) <= 0.95, 'confidence bounded above');
+// Evidence-score spot checks (deterministic, bounded).
+assert.ok(
+  computeEvidenceScore({
+    occurrences: 3, distinctInstances: 3, distinctDays: 3,
+    startTimes: [], conflicts: 0, partials: 0, contextShare: 1,
+  }) > computeEvidenceScore({
+    occurrences: 2, distinctInstances: 1, distinctDays: 1,
+    startTimes: [], conflicts: 0, partials: 0, contextShare: 1,
+  }),
+  'more evidence outranks less evidence'
+);
+assert.ok(
+  computeEvidenceScore({
+    occurrences: 2, distinctInstances: 2, distinctDays: 1,
+    startTimes: [], conflicts: 3, partials: 0, contextShare: 1,
+  }) < computeEvidenceScore({
+    occurrences: 2, distinctInstances: 2, distinctDays: 1,
+    startTimes: [], conflicts: 0, partials: 0, contextShare: 1,
+  }),
+  'conflicting orders penalize the score'
+);
+assert.ok(computeEvidenceScore({
+  occurrences: 100, distinctInstances: 30, distinctDays: 30,
+  startTimes: [], conflicts: 0, partials: 0, contextShare: 1,
+}) <= 0.95, 'confidence bounded above');
+assert.ok(computeEvidenceScore({
+  occurrences: 1, distinctInstances: 1, distinctDays: 1,
+  startTimes: [], conflicts: 10, partials: 10, contextShare: 0,
+}) >= 0.05, 'confidence bounded below');
+assert.equal(
+  scoreEvidence({
+    occurrences: 2, distinctInstances: 2, distinctDays: 1,
+    startTimes: [], conflicts: 0, partials: 0, contextShare: 1,
+    executionTotal: 4, executionSuccess: 4,
+  }).historyAdjust,
+  0.1,
+  'clean execution history adds the full bonus'
+);
+assert.equal(
+  scoreEvidence({
+    occurrences: 2, distinctInstances: 2, distinctDays: 1,
+    startTimes: [], conflicts: 0, partials: 0, contextShare: 1,
+    executionTotal: 4, executionSuccess: 0,
+  }).historyAdjust,
+  -0.1,
+  'failing execution history penalizes symmetrically'
+);
 
 // ============================================================
 // 2. CANDIDATES — registry-valid executable steps only
@@ -446,6 +495,155 @@ assert.equal(OBSERVATION_ENABLED_KEY, 'observation_enabled', 'stable setting key
     { signature: found[0].signature, approval_status: 'approved' },
   ]);
   assert.equal(suppression.suppress, true, 'e2e: history suppresses re-mining');
+
+  // Mined steps are never destructive: the mapper emits no destructive or
+  // confirmation-gated actions.
+  for (const step of cand.steps) {
+    const def = ActionRegistry.get(step.action_name);
+    assert.equal(def?.securityPolicy?.isDestructive, false, `non-destructive: ${step.action_name}`);
+    assert.equal(def?.requiresConfirmation, false, `no confirmation gate: ${step.action_name}`);
+  }
+}
+
+// ============================================================
+// 7. WORKFLOW INSTANCES — a day is not one workflow
+// ============================================================
+
+{
+  // One day, three separate instances (4h/6h gaps): the routine is found
+  // with each occurrence attributed to its own instance — never merged
+  // into one day-long workflow.
+  const day = [
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-01T08:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-01T08:01:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-01T12:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-01T12:01:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-01T18:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-01T18:01:00.000Z'),
+  ];
+  const found = minePatterns(day);
+  const routine = found.find((p) => p.occurrences === 3);
+  assert.ok(routine, 'routine split across instances still detected');
+  assert.equal(routine.distinctInstances, 3, 'occurrences attributed to separate instances');
+  for (const p of found) {
+    assert.ok(p.occurrences >= 2, 'every emitted pattern repeats');
+  }
+}
+
+{
+  // Same shape at widely scattered times fails to qualify: temporal
+  // inconsistency is real evidence against routineness.
+  const scattered = minePatterns([
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-01T02:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-01T02:01:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-01T14:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-01T14:01:00.000Z'),
+  ]);
+  assert.deepEqual(scattered, [], 'scattered-time repetition does not qualify');
+}
+
+assert.deepEqual(
+  segmentInstances(
+    [0, 60_000, 3_700_000].map((t) => t),
+    1800
+  ),
+  [0, 0, 1],
+  'gaps beyond the instance window start a new instance'
+);
+
+// ============================================================
+// 8. CONFLICTS AND PARTIALS —order violations penalize
+// ============================================================
+
+{
+  // A→B twice, B→A twice: conflicting-order evidence.
+  const conflicted: SemanticObservation[] = [
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-01T08:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-01T08:01:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-02T08:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-02T08:01:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-03T08:00:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-03T08:01:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-04T08:00:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-04T08:01:00.000Z'),
+  ];
+  const found = minePatterns(conflicted);
+  const ab = found.find((p) => p.sequence[0].action_type === 'window_focus');
+  assert.ok(ab, 'dominant order still detected');
+  assert.equal(ab.orderConsistency, 0.5, 'conflicting order recorded');
+  assert.ok(ab.confidence < 0.87, 'conflicts penalize below the clean equivalent');
+}
+
+{
+  // ABC twice plus standalone AB twice: partial evidence penalizes ABC.
+  const withPartials: SemanticObservation[] = [
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-01T08:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-01T08:01:00.000Z'),
+    evt('chrome.exe', 'focus_channel', 'H', '2026-09-01T08:02:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-02T08:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-02T08:01:00.000Z'),
+    evt('chrome.exe', 'focus_channel', 'H', '2026-09-02T08:02:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-03T08:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-03T08:01:00.000Z'),
+    evt('chrome.exe', 'window_focus', 'C', '2026-09-04T08:00:00.000Z'),
+    evt('chrome.exe', 'navigate_page', 'E', '2026-09-04T08:01:00.000Z'),
+  ];
+  const found = minePatterns(withPartials);
+  const abc = found.find((p) => p.sequence.length === 3);
+  assert.ok(abc, 'full sequence detected despite partials');
+  const clean = minePatterns(withPartials.slice(0, 6));
+  const abcClean = clean.find((p) => p.sequence.length === 3);
+  assert.ok(
+    abc && abcClean && abc.confidence < abcClean.confidence,
+    'partial evidence penalizes the full pattern'
+  );
+  // The standalone AB behavior survives as its own candidate (overlap
+  // subsumption only drops fully redundant patterns).
+  assert.ok(
+    found.some((p) => p.sequence.length === 2),
+    'standalone repetitions are preserved alongside longer patterns'
+  );
+}
+
+// ============================================================
+// 9. CONTEXT AND TEMPORAL FIELDS
+// ============================================================
+
+{
+  // find() on section-1 history: covered there; here varying titles.
+  const varied = minePatterns([
+    evt('notepad.exe', 'window_focus', 'DocA', '2026-09-01T08:00:00.000Z'),
+    evt('notepad.exe', 'window_focus', 'DocA', '2026-09-01T08:01:00.000Z'),
+    evt('notepad.exe', 'window_focus', 'DocB', '2026-09-02T08:00:00.000Z'),
+    evt('notepad.exe', 'window_focus', 'DocB', '2026-09-02T08:01:00.000Z'),
+  ]);
+  // Titles differ per occurrence pair, so no single ordered pair repeats:
+  // DocA>>DocA occurs once, DocB>>DocB occurs once.
+  assert.equal(varied.length, 0, 'context-sensitive signatures do not merge across titles');
+  const same = minePatterns([
+    evt('notepad.exe', 'window_focus', 'Notes', '2026-09-01T08:00:00.000Z'),
+    evt('notepad.exe', 'window_focus', 'Notes', '2026-09-01T08:01:00.000Z'),
+    evt('notepad.exe', 'window_focus', 'Notes', '2026-09-02T08:00:00.000Z'),
+    evt('notepad.exe', 'window_focus', 'Notes', '2026-09-02T08:01:00.000Z'),
+  ])[0];
+  assert.equal(same.contextConsistency, 1, 'identical titles agree fully');
+}
+
+// ============================================================
+// 10. EXECUTION HISTORY RESHAPES MINING SCORES
+// ============================================================
+
+{
+  const base = minePatterns(morningRoutine(['2026-09-01', '2026-09-02']))[0];
+  const sig = base.signature;
+  const good = minePatterns(morningRoutine(['2026-09-01', '2026-09-02']), {
+    executionHistory: { [sig]: { total: 6, success: 6 } },
+  })[0];
+  const bad = minePatterns(morningRoutine(['2026-09-01', '2026-09-02']), {
+    executionHistory: { [sig]: { total: 6, success: 0 } },
+  })[0];
+  assert.ok(good.confidence > base.confidence, 'clean history raises the score');
+  assert.ok(bad.confidence < base.confidence, 'failing history lowers the score');
 }
 
 console.log('Learning-loop tests passed.');
