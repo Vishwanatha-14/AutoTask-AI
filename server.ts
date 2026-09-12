@@ -47,6 +47,7 @@ import {
 import { SQLiteStorage } from './src/db/sqliteStorage';
 import { localAuth, LocalAuthManager, SESSION_TTL_MS } from './src/server/localAuth';
 import { securityHeaders, isLoopbackBindAddress } from './src/server/httpHardening';
+import { newAuditId } from './src/server/auditIds';
 import {
   OBSERVATION_ENABLED_KEY,
   isObservationEnabled,
@@ -196,7 +197,7 @@ localAuth.setAuditSink(({ event, path, method, reason }) => {
     }
     auditThrottle.set(key, now);
     storage.saveAuditLog({
-      id: `audit-${now}`,
+      id: newAuditId(),
       timestamp: new Date(now).toISOString().replace('T', ' ').slice(0, 19),
       event_type: event,
       actor: 'SECURITY_GATE',
@@ -768,7 +769,7 @@ function applyExecutionFeedback(workflowId: string): void {
     // dispatch writes DISPATCHED/FAILED rows within the same millisecond —
     // INSERT OR REPLACE would silently clobber this row on collision.
     storage.saveAuditLog({
-      id: `audit-learn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id: newAuditId('audit-learn'),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_LEARNING_UPDATED',
       actor: 'AUTOMATION_RUNNER',
@@ -815,7 +816,7 @@ const triggerEngine = new TriggerEngine({
       telemetry.event_type === 'TRIGGER_FAILED'
     ) {
       const logEntry: AuditLog = {
-        id: `audit-${Date.now()}`,
+        id: newAuditId(),
         timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
         event_type: telemetry.event_type,
         actor: 'TRIGGER_ENGINE',
@@ -901,7 +902,7 @@ app.post(['/api/agent/start', '/api/agent/observation/start'], async (req, res) 
   }
 
   const log: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'OBSERVATION_STARTED',
     actor: 'USER_OPERATOR',
@@ -935,7 +936,7 @@ app.post(['/api/agent/pause', '/api/agent/observation/pause'], async (req, res) 
   }
 
   const log: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'OBSERVATION_PAUSED',
     actor: 'USER_OPERATOR',
@@ -971,7 +972,7 @@ app.post(['/api/agent/stop', '/api/agent/emergency-stop'], async (req, res) => {
   }
 
   const log: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'EMERGENCY_KILLSWITCH_TRIGGERED',
     actor: 'USER_OPERATOR',
@@ -994,7 +995,7 @@ app.post(['/api/agent/reset-emergency-stop', '/api/agent/emergency-stop/reset'],
   agentState.state = 'idle';
 
   const log: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'EMERGENCY_STOP_DISENGAGED',
     actor: 'USER_OPERATOR',
@@ -1046,7 +1047,7 @@ app.delete('/api/agent/workflows/:id', (req, res) => {
     }
 
     storage.saveAuditLog({
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_REMOVED',
       actor: 'USER_OPERATOR',
@@ -1138,7 +1139,7 @@ app.post('/api/agent/workflows/from-instruction', async (req, res) => {
   }
 
   storage.saveWorkflow(workflow);
-  storage.saveAuditLog({ id: `audit-${Date.now()}`, timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19), event_type: 'WORKFLOW_AUTHORED', actor: 'USER_OPERATOR', details: `User authored workflow '${workflow.name}' and it is awaiting approval.`, severity: 'info' });
+  storage.saveAuditLog({ id: newAuditId(), timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19), event_type: 'WORKFLOW_AUTHORED', actor: 'USER_OPERATOR', details: `User authored workflow '${workflow.name}' and it is awaiting approval.`, severity: 'info' });
   broadcast('WORKFLOW_DETECTED', workflow);
   res.status(201).json(workflow);
 });
@@ -1271,7 +1272,7 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
     const workflowSecurity = securityPolicyEngine.evaluateWorkflowDefinition(workflow as any);
     if (!workflowSecurity.allowed) {
       const blockLog: AuditLog = {
-        id: `audit-${Date.now()}`,
+        id: newAuditId(),
         timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
         event_type: 'SECURITY_POLICY_BLOCKED',
         actor: 'PATTERN_MINER',
@@ -1314,7 +1315,7 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
     }
 
     const log: AuditLog = {
-      id: `audit-${Date.now()}-${created}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_MINED',
       actor: 'PATTERN_MINER',
@@ -1374,7 +1375,7 @@ app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) 
 
   if (created === 0) {
     const emptyLog: AuditLog = {
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_MINED',
       actor: 'PATTERN_MINER',
@@ -1396,7 +1397,7 @@ app.post('/api/agent/workflows/:id/approve', (req, res) => {
   storage.updateWorkflowApproval(req.params.id, 'approved');
 
   const log: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'WORKFLOW_APPROVED',
     actor: 'USER_OPERATOR',
@@ -1433,7 +1434,7 @@ app.post('/api/agent/workflows/:id/reject', (req, res) => {
   }
 
   const log: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'WORKFLOW_REJECTED',
     actor: 'USER_OPERATOR',
@@ -1466,7 +1467,7 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   const securityDecision = securityPolicyEngine.evaluateWorkflowDefinition(wf as any);
   if (!securityDecision.allowed) {
     const log: AuditLog = {
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'SECURITY_POLICY_BLOCKED',
       actor: 'SECURITY_GUARD',
@@ -1487,7 +1488,7 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   broadcast('EXECUTION_STARTED', { workflow_id: wf.id, name: wf.name });
 
   const startLog: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'WORKFLOW_EXECUTION_STARTED',
     actor: 'AUTOMATION_RUNNER',
@@ -1538,7 +1539,7 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
 
   if (summary.status === 'success') {
     const completeLog: AuditLog = {
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_EXECUTION_COMPLETED',
       actor: 'AUTOMATION_RUNNER',
@@ -1568,7 +1569,7 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
     const errorCategory = summary.error?.category || ExecutionErrorCategory.ACTION_FAILED;
 
     const failLog: AuditLog = {
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'WORKFLOW_EXECUTION_FAILED',
       actor: 'AUTOMATION_RUNNER',
@@ -1637,7 +1638,7 @@ app.post('/api/agent/triggers', (req, res) => {
     storage.saveTrigger(created);
 
     const log: AuditLog = {
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'TRIGGER_CREATED',
       actor: 'USER_OPERATOR',
@@ -1790,7 +1791,7 @@ app.post('/api/agent/ai/key', (req, res) => {
   }
   resetGeminiClient();
   storage.saveAuditLog({
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'AI_KEY_CONFIGURED',
     actor: 'USER_OPERATOR',
@@ -1810,7 +1811,7 @@ app.delete('/api/agent/ai/key', (req, res) => {
   }
   resetGeminiClient();
   storage.saveAuditLog({
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'AI_KEY_REMOVED',
     actor: 'USER_OPERATOR',
@@ -1836,7 +1837,7 @@ app.put('/api/agent/security/policy', (req, res) => {
   const authz = localAuth.authorizePolicyMutation(req);
   if (!authz.authorized) {
     storage.saveAuditLog({
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'POLICY_UPDATE_DENIED',
       actor: 'SECURITY_GUARD',
@@ -1859,7 +1860,7 @@ app.put('/api/agent/security/policy', (req, res) => {
   const { downgrade, changedKeys } = LocalAuthManager.isPolicyDowngrade(before as any, after as any);
   if (downgrade) {
     storage.saveAuditLog({
-      id: `audit-${Date.now()}`,
+      id: newAuditId(),
       timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
       event_type: 'POLICY_DOWNGRADED',
       actor: 'SECURITY_GUARD',
@@ -1915,7 +1916,7 @@ app.post('/api/agent/observer/mode', (req, res) => {
   });
 
   const log: AuditLog = {
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'OBSERVER_MODE_CHANGED',
     actor: 'USER_OPERATOR',
@@ -1955,7 +1956,7 @@ app.post('/api/agent/report', async (req, res) => {
   // enter the Gemini prompt. Classification is audited without values.
   const statsData = PrivacyFilter.prepareForGemini(req.body || {});
   storage.saveAuditLog({
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'GEMINI_PROMPT_SANITIZED',
     actor: 'PRIVACY_FILTER',
@@ -2025,7 +2026,7 @@ app.post('/api/agent/plan', async (req, res) => {
   // enter the Gemini prompt.
   const candidate = PrivacyFilter.prepareForGemini(req.body);
   storage.saveAuditLog({
-    id: `audit-${Date.now()}`,
+    id: newAuditId(),
     timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
     event_type: 'GEMINI_PROMPT_SANITIZED',
     actor: 'PRIVACY_FILTER',
@@ -2112,7 +2113,7 @@ async function startApp() {
     });
     if (outcome === 'started') {
       storage.saveAuditLog({
-        id: `audit-${Date.now()}`,
+        id: newAuditId(),
         timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
         event_type: 'OBSERVATION_RESUMED',
         actor: 'SYSTEM',
