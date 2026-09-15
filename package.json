@@ -90,7 +90,8 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "AutoTask AI",
-      "packElevateHelper": false
+      "packElevateHelper": false,
+      "useZip": true
     }
   }
 }
