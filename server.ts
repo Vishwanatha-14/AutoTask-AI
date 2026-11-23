@@ -2,7 +2,7 @@ import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocketServer } from 'ws';
 import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -54,6 +54,7 @@ import {
   setObservationEnabled,
   applyObservationPreference,
 } from './src/server/observationPrefs';
+import { broadcastWebSocketEvent } from './src/server/webSocketBroadcast';
 
 dotenv.config();
 
@@ -580,12 +581,7 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws/agent' });
 
 function broadcast(type: string, data: any) {
-  const payload = JSON.stringify({ type, data, timestamp: new Date().toISOString() });
-  wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
-    }
-  });
+  broadcastWebSocketEvent(wss.clients, type, data);
 }
 
 wss.on('connection', (ws, req) => {

@@ -25,6 +25,7 @@ export interface WindowsObserverOptions {
   pollingIntervalMs?: number;
   ignoredApps?: string[];
   redactSensitiveTitles?: boolean;
+  queryActiveWindow?: () => Promise<NativeWindowInfo | null>;
 }
 
 export class WindowsDesktopObserver implements IObservationProvider {
@@ -33,9 +34,11 @@ export class WindowsDesktopObserver implements IObservationProvider {
 
   private isRunning: boolean = false;
   private pollTimer: NodeJS.Timeout | null = null;
+  private lastPollStartedAt: number = 0;
   private pollingIntervalMs: number;
   private ignoredApps: Set<string>;
   private redactSensitiveTitles: boolean;
+  private queryActiveWindow: () => Promise<NativeWindowInfo | null>;
 
   private lastWindow: NativeWindowInfo | null = null;
   private lastEventTimestamp: string | undefined;
@@ -44,9 +47,11 @@ export class WindowsDesktopObserver implements IObservationProvider {
 
   private onEventCallback?: (event: SemanticEvent) => void;
   private onErrorCallback?: (error: Error) => void;
+  private pollInFlight: boolean = false;
 
   constructor(options: WindowsObserverOptions = {}) {
     this.pollingIntervalMs = options.pollingIntervalMs || 1000;
+    this.queryActiveWindow = options.queryActiveWindow || (() => WindowsNativeBridge.queryActiveWindow());
     this.ignoredApps = new Set(
       (options.ignoredApps || [
         '1password.exe',
@@ -103,14 +108,7 @@ export class WindowsDesktopObserver implements IObservationProvider {
     await this.pollOnce();
 
     // Start background polling loop
-    this.pollTimer = setInterval(() => {
-      this.pollOnce().catch((err) => {
-        this.lastError = err.message;
-        if (this.onErrorCallback) {
-          this.onErrorCallback(err);
-        }
-      });
-    }, this.pollingIntervalMs);
+    this.scheduleNextPoll();
   }
 
   public async stop(): Promise<void> {
@@ -120,6 +118,18 @@ export class WindowsDesktopObserver implements IObservationProvider {
       this.pollTimer = null;
     }
     this.lastWindow = null;
+  }
+
+  private scheduleNextPoll(): void {
+    if (!this.isRunning || this.pollTimer) return;
+
+    const elapsedSincePollStart = Date.now() - this.lastPollStartedAt;
+    const delay = Math.max(0, this.pollingIntervalMs - elapsedSincePollStart);
+    this.pollTimer = setTimeout(async () => {
+      this.pollTimer = null;
+      await this.pollOnce();
+      this.scheduleNextPoll();
+    }, delay);
   }
 
   public getStatus(): ObserverDiagnosticStatus {
@@ -142,10 +152,15 @@ export class WindowsDesktopObserver implements IObservationProvider {
    * Internal polling cycle: Inspects foreground window, filters privacy, normalizes, emits
    */
   private async pollOnce(): Promise<void> {
-    if (!this.isRunning) return;
+    if (!this.isRunning || this.pollInFlight) return;
+
+    this.pollInFlight = true;
+    this.lastPollStartedAt = Date.now();
 
     try {
-      const currentWin = await WindowsNativeBridge.queryActiveWindow();
+      const currentWin = await this.queryActiveWindow();
+      if (!this.isRunning) return;
+      this.lastError = null;
       if (!currentWin) {
         return;
       }
@@ -154,7 +169,9 @@ export class WindowsDesktopObserver implements IObservationProvider {
       const isSameWindow =
         this.lastWindow &&
         this.lastWindow.process_id === currentWin.process_id &&
-        this.lastWindow.window_title === currentWin.window_title;
+        this.lastWindow.window_title === currentWin.window_title &&
+        (this.lastWindow.hwnd === undefined || currentWin.hwnd === undefined ||
+          this.lastWindow.hwnd === currentWin.hwnd);
 
       if (isSameWindow) {
         return;
@@ -192,10 +209,15 @@ export class WindowsDesktopObserver implements IObservationProvider {
         this.onEventCallback(sanitizedEvent);
       }
     } catch (err: any) {
-      this.lastError = err.message || 'Error during window poll';
-      if (this.onErrorCallback) {
-        this.onErrorCallback(err);
+      if (!this.isRunning) return;
+      const error = err instanceof Error ? err : new Error('Error during window poll');
+      const errorMessage = error.message || 'Error during window poll';
+      if (this.lastError !== errorMessage) {
+        this.lastError = errorMessage;
+        this.onErrorCallback?.(error);
       }
+    } finally {
+      this.pollInFlight = false;
     }
   }
 }

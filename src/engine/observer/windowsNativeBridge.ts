@@ -6,7 +6,7 @@
  * Runs natively on Windows 11 ARM64 and x64 architectures.
  */
 
-import { spawn, ChildProcess } from 'child_process';
+import { spawn } from 'child_process';
 import { NativeWindowInfo } from './types';
 
 // PowerShell Script using Add-Type with User32.dll GetForegroundWindow & GetWindowText
@@ -18,53 +18,63 @@ using System.Text;
 using System.Runtime.InteropServices;
 
 public class Win32Helper {
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
+  public class NativeWindowRecord {
+    public long hwnd { get; set; }
+    public uint process_id { get; set; }
+    public string process_name { get; set; }
+    public string window_title { get; set; }
+    public string class_name { get; set; }
+  }
 
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
 
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+  public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+  public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
-    public static string GetActiveWindowDetails() {
-        IntPtr hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero) return "{}";
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
-        StringBuilder titleSb = new StringBuilder(512);
-        GetWindowText(hwnd, titleSb, 512);
+  public static NativeWindowRecord GetActiveWindowDetails() {
+    IntPtr hwnd = GetForegroundWindow();
+    if (hwnd == IntPtr.Zero) return null;
 
-        StringBuilder classSb = new StringBuilder(256);
-        GetClassName(hwnd, classSb, 256);
+    StringBuilder titleSb = new StringBuilder(512);
+    GetWindowText(hwnd, titleSb, 512);
 
-        uint pid = 0;
-        GetWindowThreadProcessId(hwnd, out pid);
+    StringBuilder classSb = new StringBuilder(256);
+    GetClassName(hwnd, classSb, 256);
 
-        string procName = "unknown";
-        try {
-            var proc = System.Diagnostics.Process.GetProcessById((int)pid);
-            procName = proc.ProcessName + ".exe";
-        } catch {}
+    uint pid = 0;
+    GetWindowThreadProcessId(hwnd, out pid);
 
-        string cleanTitle = titleSb.ToString().Replace("\\\\", "\\\\\\\\").Replace("\"", "\\\\\"");
-        string cleanClass = classSb.ToString().Replace("\\\\", "\\\\\\\\").Replace("\"", "\\\\\"");
-        string cleanProc = procName.Replace("\\\\", "\\\\\\\\").Replace("\"", "\\\\\"");
+    string procName = "unknown";
+    try {
+      var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+      procName = proc.ProcessName + ".exe";
+    } catch {}
 
-        return "{\\\"hwnd\\\":" + hwnd.ToInt64() + ",\\\"process_id\\\":" + pid + ",\\\"process_name\\\":\\\"" + cleanProc + "\\\",\\\"window_title\\\":\\\"" + cleanTitle + "\\\",\\\"class_name\\\":\\\"" + cleanClass + "\\\"}";
-    }
+    return new NativeWindowRecord {
+      hwnd = hwnd.ToInt64(),
+      process_id = pid,
+      process_name = procName,
+      window_title = titleSb.ToString(),
+      class_name = classSb.ToString()
+    };
+  }
 }
 "@
 
-try {
-    Add-Type -TypeDefinition $code -Language CSharp -ErrorAction Stop
-} catch {
-    # Type might already be defined in persistent sessions
+Add-Type -TypeDefinition $code -Language CSharp -ErrorAction Stop
+$activeWindow = [Win32Helper]::GetActiveWindowDetails()
+if ($null -eq $activeWindow) {
+  '{}'
+} else {
+  $activeWindow | ConvertTo-Json -Compress
 }
-
-[Win32Helper]::GetActiveWindowDetails()
 `;
 
 export class WindowsNativeBridge {
@@ -92,7 +102,25 @@ export class WindowsNativeBridge {
       return null;
     }
 
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
+      let output = '';
+      let settled = false;
+      let timeout: NodeJS.Timeout;
+
+      const fail = (message: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        reject(new Error(message));
+      };
+
+      const succeed = (windowInfo: NativeWindowInfo | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        resolve(windowInfo);
+      };
+
       try {
         const ps = spawn('powershell.exe', [
           '-NoProfile',
@@ -103,53 +131,61 @@ export class WindowsNativeBridge {
           WIN32_FOREGROUND_SCRIPT,
         ]);
 
-        let output = '';
-        let errorOutput = '';
-
-        const timeout = setTimeout(() => {
+        timeout = setTimeout(() => {
           try {
             ps.kill();
           } catch {}
-          resolve(null);
+          fail('Windows foreground query timed out');
         }, 3000);
 
         ps.stdout.on('data', (data) => {
           output += data.toString();
         });
 
-        ps.stderr.on('data', (data) => {
-          errorOutput += data.toString();
-        });
-
         ps.on('close', (code) => {
-          clearTimeout(timeout);
-          if (code === 0 && output.trim()) {
-            try {
-              const parsed = JSON.parse(output.trim());
-              if (parsed && (parsed.process_name || parsed.process_id)) {
-                resolve({
-                  process_id: parsed.process_id || 0,
-                  process_name: parsed.process_name || 'unknown.exe',
-                  window_title: parsed.window_title || '',
-                  class_name: parsed.class_name || '',
-                  hwnd: parsed.hwnd || 0,
-                  timestamp: new Date().toISOString(),
-                });
-                return;
-              }
-            } catch (err) {
-              // Parse error
-            }
+          if (code !== 0) {
+            fail(`Windows foreground query exited with code ${code}`);
+            return;
           }
-          resolve(null);
+
+          if (!output.trim()) {
+            fail('Windows foreground query returned no output');
+            return;
+          }
+
+          let parsed: any;
+          try {
+            parsed = JSON.parse(output.trim());
+          } catch {
+            fail('Windows foreground query returned invalid JSON');
+            return;
+          }
+
+          if (parsed && typeof parsed === 'object' && (parsed.process_name || parsed.process_id)) {
+            succeed({
+              process_id: parsed.process_id || 0,
+              process_name: parsed.process_name || 'unknown.exe',
+              window_title: parsed.window_title || '',
+              class_name: parsed.class_name || '',
+              hwnd: parsed.hwnd || 0,
+              timestamp: new Date().toISOString(),
+            });
+            return;
+          }
+
+          if (parsed && typeof parsed === 'object' && Object.keys(parsed).length === 0) {
+            succeed(null);
+            return;
+          }
+
+          fail('Windows foreground query returned an invalid window record');
         });
 
         ps.on('error', () => {
-          clearTimeout(timeout);
-          resolve(null);
+          fail('Unable to launch the Windows foreground query process');
         });
       } catch (err) {
-        resolve(null);
+        fail('Unable to start the Windows foreground query');
       }
     });
   }
