@@ -56,6 +56,16 @@ export interface Workflow {
   inputs?: Record<string, any>;
 }
 
+export interface WorkflowExecutionResult {
+  status: string;
+  message: string;
+  execution_id?: string;
+  workflow_id: string;
+  execution_status?: 'success' | 'failed' | 'aborted';
+  total_duration_ms?: number;
+  results?: any[];
+}
+
 export interface SemanticEvent {
   id: string;
   event_id: string;
@@ -140,6 +150,35 @@ export const agentApi = {
     return res.json();
   },
 
+  async previewWorkflowFromInstruction(instruction: string): Promise<Workflow> {
+    const res = await fetch(`${API_BASE}/workflows/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to generate workflow preview' }));
+      const error = new Error(err.detail || 'Failed to generate workflow preview') as Error & { code?: string; status?: number };
+      error.code = err.code;
+      error.status = res.status;
+      throw error;
+    }
+    return res.json();
+  },
+
+  async saveWorkflowDraft(workflow: Workflow): Promise<Workflow> {
+    const res = await fetch(`${API_BASE}/workflows/${encodeURIComponent(workflow.id)}/save`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workflow }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Failed to save workflow' }));
+      throw new Error(err.detail || 'Failed to save workflow');
+    }
+    return res.json();
+  },
+
   async mineWorkflows(): Promise<Workflow[]> {
     const res = await fetch(`${API_BASE}/mine-workflows`, { method: 'POST' });
     if (!res.ok) throw new Error('Failed to mine workflows');
@@ -173,12 +212,18 @@ export const agentApi = {
     return res.json();
   },
 
-  async executeWorkflow(id: string): Promise<{ status: string; message: string; execution_id?: string; workflow_id: string; execution_status?: string; results?: any[] }> {
+  async executeWorkflow(id: string): Promise<WorkflowExecutionResult> {
     const res = await fetch(`${API_BASE}/workflows/${id}/execute`, { method: 'POST' });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: 'Failed to execute workflow' }));
       const stepError = err.error?.message ? ` ${err.error.message}` : '';
-      throw new Error(err.detail || err.message || `Failed to execute workflow.${stepError}`);
+      const error = new Error(err.detail || err.message || `Failed to execute workflow.${stepError}`) as Error & {
+        result?: WorkflowExecutionResult;
+      };
+      if (err.workflow_id && err.execution_status) {
+        error.result = err as WorkflowExecutionResult;
+      }
+      throw error;
     }
     return res.json();
   },

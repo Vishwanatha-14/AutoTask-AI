@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Workflow, WorkflowStep, agentApi, connectAgentWebSocket } from '@/services/agentApi';
+import { Workflow, WorkflowExecutionResult, agentApi, connectAgentWebSocket } from '@/services/agentApi';
 import { 
   Cpu, 
   CheckCircle2, 
@@ -37,6 +37,9 @@ export function WorkflowApprovalStudio() {
   const [removalTarget, setRemovalTarget] = useState<Workflow | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [draftWorkflow, setDraftWorkflow] = useState<Workflow | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [executionResult, setExecutionResult] = useState<WorkflowExecutionResult | null>(null);
 
   const fetchWorkflows = async () => {
     setLoading(true);
@@ -84,10 +87,10 @@ export function WorkflowApprovalStudio() {
   const handleCreateWorkflow = async () => {
     setAuthoring(true);
     setActionError(null);
+    setDraftWorkflow(null);
     try {
-      await agentApi.createWorkflowFromInstruction(instruction);
-      setFilter('all');
-      await fetchWorkflows();
+      const draft = await agentApi.previewWorkflowFromInstruction(instruction);
+      setDraftWorkflow(draft);
     } catch (err: any) {
       const message = err.code === 'AI_UNAVAILABLE'
         ? 'AI planning is temporarily unavailable. Check your Gemini configuration.'
@@ -99,6 +102,29 @@ export function WorkflowApprovalStudio() {
       setActionError(message);
     } finally {
       setAuthoring(false);
+    }
+  };
+
+  const handleSaveWorkflow = async () => {
+    if (!draftWorkflow) return;
+    setSavingDraft(true);
+    setActionError(null);
+    try {
+      const savedWorkflow = await agentApi.saveWorkflowDraft(draftWorkflow);
+      setDraftWorkflow(null);
+      setInstruction('');
+      setFilter('all');
+      setSuccessMessage(`Workflow "${savedWorkflow.name}" saved and is awaiting approval.`);
+      window.setTimeout(() => setSuccessMessage(null), 3500);
+      try {
+        setWorkflows(await agentApi.listWorkflows());
+      } catch (err: any) {
+        setActionError(`Workflow saved, but the workflow list could not be refreshed: ${err.message || 'Unknown error'}`);
+      }
+    } catch (err: any) {
+      setActionError(err.message || 'Unable to save the workflow. Please try again.');
+    } finally {
+      setSavingDraft(false);
     }
   };
 
@@ -127,11 +153,14 @@ export function WorkflowApprovalStudio() {
   const handleExecute = async (id: string) => {
     setExecutingId(id);
     setActionError(null);
+    setExecutionResult(null);
     try {
-      await agentApi.executeWorkflow(id);
+      const result = await agentApi.executeWorkflow(id);
+      setExecutionResult(result);
       await fetchWorkflows();
     } catch (err: any) {
       console.error('Failed to execute workflow:', err);
+      setExecutionResult(err.result || null);
       setActionError(err.message || 'Execution failed or blocked by guardrails.');
     } finally {
       setExecutingId(null);
@@ -179,12 +208,15 @@ export function WorkflowApprovalStudio() {
         <div className="p-6 glass-panel rounded-[2rem] border border-accent-blue/20 space-y-4">
         <div>
           <h2 className="text-lg font-black text-white">Write a workflow</h2>
-          <p className="text-xs text-text-dim mt-1">Describe a supported desktop task in one sentence. The workflow is created with approval and can be run below.</p>
+          <p className="text-xs text-text-dim mt-1">Describe a supported desktop task. Review the proposed steps before saving; saved workflows still require approval before they can run.</p>
         </div>
         <div className="flex flex-col lg:flex-row gap-3">
           <input
             value={instruction}
-            onChange={(event) => setInstruction(event.target.value)}
+            onChange={(event) => {
+              setInstruction(event.target.value);
+              setDraftWorkflow(null);
+            }}
             className="flex-1 px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-sm text-white outline-none focus:border-accent-blue/50"
             placeholder="Describe the desktop task you want to automate"
           />
@@ -193,7 +225,7 @@ export function WorkflowApprovalStudio() {
             disabled={authoring || !instruction.trim()}
             className="px-6 py-3 bg-accent-blue/20 text-accent-blue border border-accent-blue/40 rounded-xl text-xs font-black uppercase tracking-widest disabled:opacity-40"
           >
-            {authoring ? 'Creating...' : 'Create Workflow'}
+            {authoring ? 'Generating...' : 'Generate Workflow'}
           </button>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -209,8 +241,69 @@ export function WorkflowApprovalStudio() {
         </div>
       )}
 
+      {draftWorkflow && (
+        <div className="p-6 glass-panel rounded-[2rem] border border-amber-400/20 space-y-4">
+          <div>
+            <h2 className="text-lg font-black text-white">Review proposed workflow</h2>
+            <p className="text-xs text-text-dim mt-1">{draftWorkflow.name} · {draftWorkflow.steps.length} step(s) · Pending approval after save</p>
+            <p className="text-[10px] text-text-dim mt-1 font-mono break-all">ID: {draftWorkflow.id}</p>
+          </div>
+          <div className="space-y-2">
+            {draftWorkflow.steps.map((step, index) => (
+              <div key={step.id || index} className="p-3 rounded-xl bg-white/[0.03] border border-white/5">
+                <p className="text-xs font-bold text-white">{step.step_order}. {step.action_name} <span className="text-text-dim font-normal">— {step.target_element}</span></p>
+                <pre className="mt-2 text-[10px] text-zinc-400 whitespace-pre-wrap break-words">{JSON.stringify(step.parameters, null, 2)}</pre>
+              </div>
+            ))}
+          </div>
+          <div className="flex justify-end gap-3">
+            <button
+              type="button"
+              onClick={() => setDraftWorkflow(null)}
+              disabled={savingDraft}
+              className="px-5 py-2.5 bg-white/5 text-zinc-300 border border-white/10 hover:bg-white/10 rounded-xl text-xs font-black uppercase tracking-widest disabled:opacity-40"
+            >
+              Discard
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveWorkflow}
+              disabled={savingDraft}
+              className="px-5 py-2.5 bg-accent-blue/20 text-accent-blue border border-accent-blue/40 hover:bg-accent-blue/30 rounded-xl text-xs font-black uppercase tracking-widest disabled:opacity-40"
+            >
+              {savingDraft ? 'Saving...' : 'Save Workflow'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {actionError && (
         <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs">{actionError}</div>
+      )}
+
+      {executionResult && (
+        <div className={cn(
+          "p-5 rounded-2xl border space-y-3",
+          executionResult.execution_status === 'success'
+            ? "bg-green-500/10 border-green-500/30 text-green-200"
+            : "bg-amber-500/10 border-amber-500/30 text-amber-200"
+        )}>
+          <div>
+            <h2 className="text-sm font-black uppercase tracking-wider">
+              Execution {executionResult.execution_status || executionResult.status}
+            </h2>
+            <p className="text-xs mt-1">{executionResult.message}</p>
+            {executionResult.execution_id && <p className="text-[10px] mt-1 opacity-70">Execution ID: {executionResult.execution_id}</p>}
+          </div>
+          {executionResult.results?.map((result, index) => (
+            <div key={result.step_id || index} className="text-xs border-t border-white/10 pt-2">
+              <span className="font-bold">{result.step_order}. {result.action}</span>
+              <span className="ml-2">{result.status}</span>
+              {result.error?.message && <p className="text-red-200 mt-1">{result.error.message}</p>}
+              {result.verification?.details && <p className="opacity-70 mt-1">{result.verification.details}</p>}
+            </div>
+          ))}
+        </div>
       )}
 
       {successMessage && (

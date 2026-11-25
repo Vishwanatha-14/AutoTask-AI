@@ -48,6 +48,7 @@ import { SQLiteStorage } from './src/db/sqliteStorage';
 import { localAuth, LocalAuthManager, SESSION_TTL_MS } from './src/server/localAuth';
 import { securityHeaders, isLoopbackBindAddress } from './src/server/httpHardening';
 import { newAuditId } from './src/server/auditIds';
+import { newWorkflowId } from './src/server/workflowIds';
 import {
   OBSERVATION_ENABLED_KEY,
   isObservationEnabled,
@@ -1062,9 +1063,9 @@ function createWorkflowFromSteps(
   instruction: string,
   steps: PlannedStep[],
   name?: string,
-  options?: { idPrefix?: string; triggerType?: string; inputs?: Record<string, any> }
+  options?: { idPrefix?: string; id?: string; triggerType?: string; inputs?: Record<string, any> }
 ): Workflow {
-  const workflowId = `${options?.idPrefix || 'wf-authored'}-${Date.now()}`;
+  const workflowId = options?.id || newWorkflowId(options?.idPrefix || 'wf-authored');
   const normalizedSteps = validatePlan(steps).map((step, index) => ({
     id: `${workflowId}-${index + 1}`,
     workflow_id: workflowId,
@@ -1094,50 +1095,151 @@ function createWorkflowFromSteps(
   };
 }
 
-app.post('/api/agent/workflows/from-instruction', async (req, res) => {
+async function buildWorkflowFromInstruction(instruction: string): Promise<Workflow> {
+  let plan: PlannedStep[];
+  try {
+    plan = planOfflineInstruction(instruction);
+  } catch (offlineError) {
+    if (!(offlineError instanceof WorkflowPlanError) || offlineError.code === 'UNSAFE_REQUEST') throw offlineError;
+    const client = getGeminiClient();
+    if (!client) {
+      throw new WorkflowPlanError('AI_UNAVAILABLE', 'AI planning is temporarily unavailable. Check your Gemini configuration.');
+    }
+    const response = await client.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: `Convert this desktop automation request into JSON only. Use only safe registered actions: ${ActionRegistry.listActionNames().join(', ')}. Never use shell commands, scripts, arbitrary executable paths, credential access, destructive filesystem actions, registry changes, security bypasses, or privilege escalation. Each step must contain action_name, target_element, parameters, verification_type, timeout_sec. Request:${AIPromptBoundary.wrapUntrustedContent(instruction)}`,
+      config: { responseMimeType: 'application/json' },
+    });
+    plan = parsePlannerResponse(response.text || '');
+  }
+
+  const boundaryResult = AIPromptBoundary.validateGeneratedPlan({ steps: plan }, securityPolicyEngine);
+  if (!boundaryResult.valid || !boundaryResult.sanitizedWorkflow) {
+    throw new WorkflowPlanError('UNSAFE_REQUEST', boundaryResult.securityDecision.message);
+  }
+
+  const workflow = createWorkflowFromSteps(
+    instruction,
+    boundaryResult.sanitizedWorkflow.steps as PlannedStep[],
+  );
+  const workflowSecurity = securityPolicyEngine.evaluateWorkflowDefinition(workflow as any);
+  if (!workflowSecurity.allowed) {
+    throw new WorkflowPlanError('UNSAFE_REQUEST', workflowSecurity.message);
+  }
+  return workflow;
+}
+
+function respondToWorkflowPlanError(res: express.Response, err: any) {
+  const code = err instanceof WorkflowPlanError ? err.code : 'MALFORMED_PLAN';
+  const status = code === 'AI_UNAVAILABLE' ? 503 : code === 'UNSAFE_REQUEST' ? 403 : 400;
+  return res.status(status).json({
+    code,
+    detail: err.message || 'Could not create a safe executable workflow.',
+  });
+}
+
+function persistAuthoredWorkflow(workflow: Workflow): void {
+  storage.saveWorkflow(workflow);
+  storage.saveAuditLog({
+    id: newAuditId(),
+    timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    event_type: 'WORKFLOW_AUTHORED',
+    actor: 'USER_OPERATOR',
+    details: `User authored workflow '${workflow.name}' and it is awaiting approval.`,
+    severity: 'info',
+  });
+  broadcast('WORKFLOW_DETECTED', workflow);
+}
+
+app.post('/api/agent/workflows/preview', async (req, res) => {
   const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction.trim() : '';
-  if (!instruction || instruction.length > 1000) return res.status(400).json({ detail: 'Enter an instruction between 1 and 1000 characters.' });
+  if (!instruction || instruction.length > 1000) {
+    return res.status(400).json({ detail: 'Enter an instruction between 1 and 1000 characters.' });
+  }
+
+  try {
+    return res.json(await buildWorkflowFromInstruction(instruction));
+  } catch (err: any) {
+    return respondToWorkflowPlanError(res, err);
+  }
+});
+
+app.post('/api/agent/workflows/:id/save', (req, res) => {
+  const workflowId = req.params.id;
+  if (!/^wf-authored-[A-Za-z0-9._:-]{1,200}$/.test(workflowId)) {
+    return res.status(400).json({ detail: 'Invalid workflow ID.' });
+  }
+  if (storage.getWorkflowById(workflowId)) {
+    return res.status(409).json({ detail: 'A workflow with this ID already exists. Generate a new preview before saving.' });
+  }
+
+  const draft = req.body?.workflow;
+  const instruction = typeof draft?.intent === 'string' ? draft.intent.trim() : '';
+  if (
+    !draft ||
+    draft.id !== workflowId ||
+    draft.trigger_type !== 'user_authored' ||
+    !instruction ||
+    instruction.length > 1000
+  ) {
+    return res.status(400).json({ detail: 'The workflow draft is invalid or does not match the requested ID.' });
+  }
 
   let workflow: Workflow;
   try {
-    let plan: PlannedStep[];
-    try {
-      plan = planOfflineInstruction(instruction);
-    } catch (offlineError) {
-      if (!(offlineError instanceof WorkflowPlanError) || offlineError.code === 'UNSAFE_REQUEST') throw offlineError;
-      const client = getGeminiClient();
-      if (!client) {
-        throw new WorkflowPlanError('AI_UNAVAILABLE', 'AI planning is temporarily unavailable. Check your Gemini configuration.');
-      }
-      const response = await client.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `Convert this desktop automation request into JSON only. Use only safe registered actions: ${ActionRegistry.listActionNames().join(', ')}. Never use shell commands, scripts, arbitrary executable paths, credential access, destructive filesystem actions, registry changes, security bypasses, or privilege escalation. Each step must contain action_name, target_element, parameters, verification_type, timeout_sec. Request:${AIPromptBoundary.wrapUntrustedContent(instruction)}`,
-        config: { responseMimeType: 'application/json' },
-      });
-      plan = parsePlannerResponse(response.text || '');
-    }
-
+    const plan = validatePlan(draft.steps);
     const boundaryResult = AIPromptBoundary.validateGeneratedPlan({ steps: plan }, securityPolicyEngine);
     if (!boundaryResult.valid || !boundaryResult.sanitizedWorkflow) {
       throw new WorkflowPlanError('UNSAFE_REQUEST', boundaryResult.securityDecision.message);
     }
-    plan = boundaryResult.sanitizedWorkflow.steps as PlannedStep[];
 
-    workflow = createWorkflowFromSteps(instruction, plan);
+    const name = typeof draft.name === 'string' ? draft.name.trim().slice(0, 100) : '';
+    workflow = createWorkflowFromSteps(
+      instruction,
+      boundaryResult.sanitizedWorkflow.steps as PlannedStep[],
+      name || undefined,
+      { id: workflowId },
+    );
     const workflowSecurity = securityPolicyEngine.evaluateWorkflowDefinition(workflow as any);
     if (!workflowSecurity.allowed) {
       throw new WorkflowPlanError('UNSAFE_REQUEST', workflowSecurity.message);
     }
   } catch (err: any) {
-    const code = err instanceof WorkflowPlanError ? err.code : 'MALFORMED_PLAN';
-    const status = code === 'AI_UNAVAILABLE' ? 503 : code === 'UNSAFE_REQUEST' ? 403 : 400;
-    return res.status(status).json({ code, detail: err.message || 'Could not create a safe executable workflow.' });
+    return respondToWorkflowPlanError(res, err);
   }
 
-  storage.saveWorkflow(workflow);
-  storage.saveAuditLog({ id: newAuditId(), timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19), event_type: 'WORKFLOW_AUTHORED', actor: 'USER_OPERATOR', details: `User authored workflow '${workflow.name}' and it is awaiting approval.`, severity: 'info' });
-  broadcast('WORKFLOW_DETECTED', workflow);
-  res.status(201).json(workflow);
+  try {
+    persistAuthoredWorkflow(workflow);
+    return res.status(201).json(workflow);
+  } catch (err: any) {
+    console.error('Failed to save authored workflow:', err);
+    return res.status(500).json({ detail: 'The validated workflow could not be saved.' });
+  }
+});
+
+app.post('/api/agent/workflows/from-instruction', async (req, res) => {
+  const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction.trim() : '';
+  if (!instruction || instruction.length > 1000) {
+    return res.status(400).json({ detail: 'Enter an instruction between 1 and 1000 characters.' });
+  }
+
+  let workflow: Workflow;
+  try {
+    workflow = await buildWorkflowFromInstruction(instruction);
+  } catch (err: any) {
+    if (!(err instanceof WorkflowPlanError)) {
+      console.error('Failed to create workflow from instruction:', err);
+    }
+    return respondToWorkflowPlanError(res, err);
+  }
+
+  try {
+    persistAuthoredWorkflow(workflow);
+    return res.status(201).json(workflow);
+  } catch (err: any) {
+    console.error('Failed to save workflow from instruction:', err);
+    return res.status(500).json({ detail: 'The validated workflow could not be saved.' });
+  }
 });
 
 app.post(['/api/agent/mine-workflows', '/api/agent/workflows/mine'], (req, res) => {
