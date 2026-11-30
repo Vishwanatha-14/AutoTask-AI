@@ -7,6 +7,7 @@ import dotenv from 'dotenv';
 import { GoogleGenAI } from '@google/genai';
 import {
   WorkflowRunner,
+  WorkflowExecutionSummary,
   WorkflowDefinition,
   ExecutionControlState,
   ExecutionErrorCategory,
@@ -1595,26 +1596,52 @@ app.post('/api/agent/workflows/:id/execute', async (req, res) => {
   };
   storage.saveAuditLog(startLog);
 
-  const summary = await workflowRunner.executeWorkflow(
-    wf as any,
-    controlState,
-    {
-      onStepStart: (order, action, target) => {
-        broadcast('STEP_STARTED', { workflow_id: wf.id, step_order: order, action, target });
+  const executionStartedAt = Date.now();
+  let summary: WorkflowExecutionSummary;
+  try {
+    summary = await workflowRunner.executeWorkflow(
+      wf as any,
+      controlState,
+      {
+        onStepStart: (order, action, target) => {
+          broadcast('STEP_STARTED', { workflow_id: wf.id, step_order: order, action, target });
+        },
+        onStepComplete: (stepRes) => {
+          broadcast('STEP_COMPLETED', {
+            workflow_id: wf.id,
+            step_id: stepRes.step_id,
+            step_order: stepRes.step_order,
+            action: stepRes.action,
+            status: stepRes.status,
+            attempts: stepRes.attempts,
+            duration_ms: stepRes.duration_ms,
+          });
+        },
+      }
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    summary = {
+      execution_id: `exec-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      workflow_id: wf.id,
+      workflow_name: wf.name,
+      status: 'failed',
+      total_duration_ms: Date.now() - executionStartedAt,
+      total_steps: wf.steps.length,
+      completed_steps: 0,
+      step_results: [],
+      error: {
+        failed_step_id: 'unknown',
+        failed_step_order: 0,
+        category: ExecutionErrorCategory.ACTION_FAILED,
+        message: message || 'Workflow execution threw an error.',
       },
-      onStepComplete: (stepRes) => {
-        broadcast('STEP_COMPLETED', {
-          workflow_id: wf.id,
-          step_id: stepRes.step_id,
-          step_order: stepRes.step_order,
-          action: stepRes.action,
-          status: stepRes.status,
-          attempts: stepRes.attempts,
-          duration_ms: stepRes.duration_ms,
-        });
+      context: {
+        workflow: { id: wf.id, name: wf.name, inputs: wf.inputs || {} },
+        steps: {},
       },
-    }
-  );
+    };
+  }
 
   agentState.state = prevState === 'executing' ? 'idle' : prevState;
   agentState.active_workflow_id = null;

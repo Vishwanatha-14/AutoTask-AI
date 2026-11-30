@@ -290,7 +290,15 @@ export function WorkflowApprovalStudio() {
         )}>
           <div>
             <h2 className="text-sm font-black uppercase tracking-wider">
-              Execution {executionResult.execution_status || executionResult.status}
+              Execution {
+                executionResult.execution_status === 'success'
+                  ? 'Completed'
+                  : executionResult.execution_status === 'failed'
+                    ? 'Failed'
+                    : executionResult.execution_status === 'aborted'
+                      ? 'Aborted'
+                      : executionResult.status
+              }
             </h2>
             <p className="text-xs mt-1">{executionResult.message}</p>
             {executionResult.execution_id && <p className="text-[10px] mt-1 opacity-70">Execution ID: {executionResult.execution_id}</p>}

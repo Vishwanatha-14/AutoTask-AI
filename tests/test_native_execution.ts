@@ -16,6 +16,7 @@ import {
   ExecutionErrorCategory,
   WorkflowDefinition,
 } from '../src/engine/index';
+import { SQLiteStorage } from '../src/db/sqliteStorage';
 
 async function runTests() {
   console.log('====================================================');
@@ -197,7 +198,7 @@ async function runTests() {
           step_order: 2,
           action_name: 'fill_input',
           target_element: 'Editor Content',
-          parameters: { text: 'Automated test note content.' },
+          parameters: { text: 'Automated test note content.', control_name: 'Editor Content' },
           expected_result: 'Text entered',
           verification_type: 'schema_validation',
           timeout_sec: 10,
@@ -208,7 +209,7 @@ async function runTests() {
           step_order: 3,
           action_name: 'read_ui_state',
           target_element: 'Editor Content',
-          parameters: {},
+          parameters: { control_name: 'Editor Content' },
           expected_result: 'UI State read',
           verification_type: 'schema_validation',
           timeout_sec: 10,
@@ -244,6 +245,67 @@ async function runTests() {
 
     const unapprovedSummary = await runner.executeWorkflow(unapprovedWf);
     assert(unapprovedSummary.status === 'failed', 'Unapproved workflow execution is rejected');
+
+    const emptySummary = await runner.executeWorkflow({ ...sampleWorkflow, steps: [] });
+    assert(emptySummary.status === 'failed', 'Workflow with no steps is not reported as completed');
+
+    const partialWorkflow: WorkflowDefinition = {
+      ...sampleWorkflow,
+      id: 'wf-partial',
+      steps: sampleWorkflow.steps.slice(0, 2),
+    };
+    const failingDriver = new SimulationDriver();
+    failingDriver.setOverride('fill_input', { shouldFail: true, failAttemptsCount: 1, errorMessage: 'Step failed' });
+    const partialSummary = await new WorkflowRunner('simulation', failingDriver).executeWorkflow(partialWorkflow);
+    assert(partialSummary.status === 'failed', 'Partial execution is not reported as completed');
+    assert(partialSummary.completed_steps === 1 && partialSummary.step_results.length === 2, 'Partial execution preserves step results');
+
+    class ThrowingSimulationDriver extends SimulationDriver {
+      override async execute(
+        actionName: string,
+        targetElement: string,
+        parameters: Record<string, any>,
+        timeoutMs: number,
+        abortSignal?: AbortSignal
+      ) {
+        if (actionName === 'fill_input') throw new Error('Driver threw during execution');
+        return super.execute(actionName, targetElement, parameters, timeoutMs, abortSignal);
+      }
+    }
+    const thrownSummary = await new WorkflowRunner('simulation', new ThrowingSimulationDriver())
+      .executeWorkflow(partialWorkflow);
+    assert(thrownSummary.status === 'failed', 'Thrown execution error fails the workflow');
+    assert(thrownSummary.error?.message === 'Driver threw during execution', 'Thrown execution error is retained in the result');
+    assert(thrownSummary.completed_steps === 1, 'Thrown execution error preserves earlier successful steps');
+  }
+
+  // ----------------------------------------------------
+  // TEST SECTION 6: Run-level Error Count Idempotency
+  // ----------------------------------------------------
+  {
+    const storage = new SQLiteStorage(':memory:');
+    const failedRun = {
+      id: 'exec-duplicate-result',
+      workflow_id: 'wf-test-001',
+      execution_status: 'failed',
+      total_duration_ms: 10,
+      completed_steps: 1,
+      total_steps: 2,
+      executed_at: new Date().toISOString(),
+    };
+    storage.saveExecution(failedRun);
+    storage.saveExecution(failedRun);
+    assert(storage.getExecutionMetrics().failed === 1, 'Duplicate result for one run increments the error count once');
+
+    storage.saveExecution({
+      ...failedRun,
+      id: 'exec-success',
+      execution_status: 'success',
+      completed_steps: 2,
+      total_steps: 2,
+    });
+    const metrics = storage.getExecutionMetrics();
+    assert(metrics.failed === 1 && metrics.completed === 1, 'Successful run does not increment the error count');
   }
 
   console.log('\n====================================================');

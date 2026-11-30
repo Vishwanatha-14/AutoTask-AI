@@ -142,6 +142,15 @@ export class WorkflowRunner {
     const sortedSteps = [...workflow.steps].sort((a, b) => a.step_order - b.step_order);
     let failureInfo: WorkflowExecutionSummary['error'] | undefined;
 
+    if (sortedSteps.length === 0) {
+      failureInfo = {
+        failed_step_id: 'none',
+        failed_step_order: 0,
+        category: ExecutionErrorCategory.NON_RETRYABLE_FAILURE,
+        message: 'Workflow contains no steps to execute.',
+      };
+    }
+
     // 4. Sequential Step Execution Loop
     for (const step of sortedSteps) {
       // Re-verify circuit breaker before dispatching each step
@@ -157,12 +166,35 @@ export class WorkflowRunner {
 
       callbacks?.onStepStart?.(step.step_order, step.action_name, step.target_element);
 
-      const stepResult = await this.pipeline.executeStep(
-        step,
-        context,
-        controlState,
-        workflow.approval_status
-      );
+      let stepResult: StepExecutionResult;
+      try {
+        stepResult = await this.pipeline.executeStep(
+          step,
+          context,
+          controlState,
+          workflow.approval_status
+        );
+      } catch (error) {
+        stepResult = {
+          step_id: step.id,
+          step_order: step.step_order,
+          action: step.action_name,
+          target: step.target_element,
+          status: 'failed',
+          outcome: 'FAILED',
+          duration_ms: 0,
+          attempts: 0,
+          output: null,
+          resolved_parameters: {},
+          error: {
+            category: ExecutionErrorCategory.ACTION_FAILED,
+            message: error instanceof Error ? error.message : String(error),
+            attempt: 0,
+          },
+          verification: { status: 'failed', details: 'Execution stopped before verification completed.' },
+          telemetry: [],
+        };
+      }
       stepResults.push(stepResult);
       callbacks?.onStepComplete?.(stepResult);
 
@@ -194,7 +226,11 @@ export class WorkflowRunner {
     }
 
     const totalDuration = Date.now() - startTime;
-    const isOverallSuccess = !failureInfo && stepResults.every((r) => r.status === 'success');
+    const isOverallSuccess =
+      sortedSteps.length > 0 &&
+      stepResults.length === sortedSteps.length &&
+      !failureInfo &&
+      stepResults.every((r) => r.status === 'success');
 
     const summary: WorkflowExecutionSummary = {
       execution_id: executionId,
