@@ -69,6 +69,29 @@ const BIND_HOST = process.env.BIND_HOST || '127.0.0.1';
 
 app.use(securityHeaders);
 
+// Bound mutating API requests to reduce local-service abuse and accidental loops.
+const mutationBuckets = new Map<string, { count: number; resetAt: number }>();
+const MUTATION_WINDOW_MS = 60_000;
+const MUTATION_LIMIT = 120;
+app.use('/api/agent', (req, res, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    return next();
+  }
+  const key = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const bucket = mutationBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    mutationBuckets.set(key, { count: 1, resetAt: now + MUTATION_WINDOW_MS });
+    return next();
+  }
+  if (bucket.count >= MUTATION_LIMIT) {
+    res.setHeader('Retry-After', Math.ceil((bucket.resetAt - now) / 1000));
+    return res.status(429).json({ detail: 'Too many mutation requests. Please wait before retrying.' });
+  }
+  bucket.count += 1;
+  return next();
+});
+
 // Origin/Host validation for every route (localhost desktop service;
 // malicious websites are rejected here, native clients omit Origin).
 app.use(localAuth.originHostGuard);
@@ -837,7 +860,7 @@ app.get(['/health', '/api/health'], (req, res) => {
   res.json({
     status: 'ok',
     app: 'AutoTask AI',
-    version: '1.0.3',
+    version: '1.1.0',
     instance: process.env.AUTOTASK_INSTANCE_ID || null,
   });
 });
@@ -845,6 +868,9 @@ app.get(['/health', '/api/health'], (req, res) => {
 // 2. Local Session Handshake
 app.get('/api/auth/session', (req, res) => {
   const isLoop = localAuth.isLoopback(req);
+  if (!isLoop) {
+    return res.status(403).json({ detail: 'Local session issuance requires a loopback connection.' });
+  }
   const sessionToken = localAuth.generateSessionToken();
   res.cookie('autotask_session', sessionToken, {
     httpOnly: true,

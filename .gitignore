@@ -10,7 +10,7 @@ coverage/
 !.env.example
 .venv/
 venv/
-data/.autotask_token
+/data/
 
 __pycache__/
 *.py[cod]

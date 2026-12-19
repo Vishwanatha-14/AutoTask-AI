@@ -67,7 +67,7 @@ export class LocalAuthManager {
   /**
    * Validates a browser/native Origin header against the localhost allowlist.
    *
-   * Accepts ONLY http(s)://localhost[:port] and http(s)://127.0.0.1[:port].
+   * Accepts ONLY http(s)://localhost:3000 and http(s)://127.0.0.1:3000.
    * Rejects attacker domains, substring tricks (localhost.attacker.com),
    * userinfo tricks, paths, whitespace, and malformed values via strict
    * re-serialization equality. Absent Origin is allowed (see verifyRequestOrigin).
@@ -89,6 +89,9 @@ export class LocalAuthManager {
       return false;
     }
     if (url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') {
+      return false;
+    }
+    if (url.port !== '3000') {
       return false;
     }
     return origin === `${url.protocol}//${url.host}`;
@@ -380,13 +383,7 @@ export class LocalAuthManager {
       return next();
     }
 
-    // 4. In development/local desktop loopback environment:
-    // If request originates locally from loopback host, permit read/write and auto-issue session
-    if (this.isLoopback(req)) {
-      return next();
-    }
-
-    // 5. Reject external / unauthorized requests (metadata-only audit)
+    // 4. Reject external / unauthorized requests (metadata-only audit)
     this.auditSink({
       event: 'AUTH_REJECTED',
       path: req.path,
@@ -395,7 +392,7 @@ export class LocalAuthManager {
     });
     res.status(401).json({
       error: 'UNAUTHORIZED_LOCAL_ACCESS',
-      detail: 'AutoTask AI local desktop server requires a valid local token (x-autotask-token) or loopback authorization.',
+      detail: 'AutoTask AI local desktop server requires a valid local token or session.',
     });
   };
 
@@ -419,10 +416,6 @@ export class LocalAuthManager {
     const cookieHeader = req.headers.cookie || '';
     const sessionMatch = cookieHeader.match(/autotask_session=([a-zA-Z0-9_.-]+)/);
     if (sessionMatch && this.validateSessionToken(sessionMatch[1])) {
-      return true;
-    }
-
-    if (this.isLoopback(req)) {
       return true;
     }
 

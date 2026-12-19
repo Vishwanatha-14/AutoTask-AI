@@ -88,7 +88,7 @@ assert.equal(isLoopbackBindAddress(undefined), false, 'missing bind rejected');
   assert.ok(!fs.existsSync(path.join(process.cwd(), '.env')), 'no .env file present');
   const gitignore = fs.readFileSync(path.join(process.cwd(), '.gitignore'), 'utf8');
   assert.ok(gitignore.includes('.env'), '.env ignored');
-  assert.ok(gitignore.includes('.autotask_token'), 'token file ignored');
+  assert.ok(gitignore.includes('/data/'), 'runtime data and token files ignored');
   assert.ok(gitignore.includes('*.db'), 'databases ignored');
 }
 

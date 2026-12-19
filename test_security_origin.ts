@@ -26,8 +26,8 @@ function expectHostReject(value: unknown, label: string) {
 expectAllow('http://localhost:3000', 'localhost http origin allowed');
 expectAllow('https://localhost:3000', 'localhost https origin allowed');
 expectAllow('http://127.0.0.1:3000', '127.0.0.1 http origin allowed');
-expectAllow('https://127.0.0.1:8443', '127.0.0.1 https origin allowed');
-expectAllow('http://localhost', 'localhost without port allowed');
+expectOriginReject('https://127.0.0.1:8443', 'non-application HTTPS port rejected');
+expectOriginReject('http://localhost', 'localhost without application port rejected');
 expectOriginReject('http://LOCALHOST:3000', 'uppercase localhost rejected (strict match)');
 
 // ---- Attacker origins ----
@@ -158,10 +158,15 @@ function wsReq(url: string, headers: Record<string, any>) {
   return { url, headers, socket: { remoteAddress: '127.0.0.1' } } as any;
 }
 
+const wsSession = localAuth.generateSessionToken();
 assert.equal(
-  localAuth.verifyWebSocketConnection(wsReq('/ws/agent', { host: '127.0.0.1:3000', origin: 'http://localhost:3000' })),
+  localAuth.verifyWebSocketConnection(wsReq('/ws/agent', {
+    host: '127.0.0.1:3000',
+    origin: 'http://localhost:3000',
+    cookie: `autotask_session=${wsSession}`,
+  })),
   true,
-  'WebSocket localhost Origin allowed',
+  'WebSocket exact localhost Origin allowed',
 );
 assert.equal(
   localAuth.verifyWebSocketConnection(wsReq('/ws/agent', { host: '127.0.0.1:3000', origin: 'https://evil.com' })),
@@ -170,8 +175,8 @@ assert.equal(
 );
 assert.equal(
   localAuth.verifyWebSocketConnection(wsReq('/ws/agent', { host: '127.0.0.1:3000' })),
-  true,
-  'WebSocket missing Origin allowed for native clients',
+  false,
+  'WebSocket missing Origin requires authentication',
 );
 assert.equal(
   localAuth.verifyWebSocketConnection(wsReq('/ws/agent', { host: 'evil.com', origin: 'http://localhost:3000' })),

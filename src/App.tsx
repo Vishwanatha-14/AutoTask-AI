@@ -47,7 +47,9 @@ export default function App() {
   };
 
   useEffect(() => {
-    fetchAgentStatus();
+    void fetch('/api/auth/session', { credentials: 'same-origin' })
+      .then(() => fetchAgentStatus())
+      .catch(() => fetchAgentStatus());
 
     // Track WebSocket connection state
     const unsubConn = agentWebSocket.onConnectionStateChange((connected) => {
